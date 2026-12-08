@@ -31,6 +31,8 @@ Noteskin.ElementRedirs = {
 	["Hold Bottomcap Inactive"] = "Hold Bottomcap Active";
 	["Hold Tail Inactive"] = "Hold Tail Active";
 	--
+	["Roll Body Active"] = "Hold Body Active";
+	["Roll Body Inactive"] = "Hold Body Active";
 	["Roll Tail Active"] = "Hold Tail Active";
 	["Roll Tail Inactive"] = "Hold Tail Active";
 }
