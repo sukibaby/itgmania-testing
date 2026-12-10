@@ -1,7 +1,7 @@
 # libexpat (MIT licensed), built as a static library from the git submodule at
 # extern/expat. The submodule is the libexpat repository, so the library
 # sources live in expat/expat/lib.
-set(EXPAT_ROOT "${SM_EXTERN_DIR}/expat/expat")
+set(EXPAT_ROOT "${SM_EXTERN_DIR}/libexpat/expat")
 set(EXPAT_LIB_DIR "${EXPAT_ROOT}/lib")
 
 if(NOT EXISTS "${EXPAT_LIB_DIR}/xmlparse.c")

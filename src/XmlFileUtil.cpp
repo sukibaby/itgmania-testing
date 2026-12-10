@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstddef>
+// #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+// #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <map>
+// #include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -368,7 +368,7 @@ bool WriteDocument(
 
   if (checksum && w.FlushBuffer()) {
     char trailer[64];
-    std::snprintf(
+    snprintf(
         trailer, sizeof(trailer), "%s%08x%s\n", kChecksumPrefix,
         static_cast<unsigned>(w.crc()), kChecksumSuffix);
     w.Write(trailer);
@@ -639,7 +639,7 @@ class XmlBuilder {
          * is no end tag in the input); for <a></a> it is the length of
          * "</a>". */
         if (fr.node->GetAttr(XNode::kTextAttribute) == nullptr &&
-            XML_GetCurrentByteCount(parser_) != 0) {
+            XML_GetCurrentByteCount64(parser_) != 0) {
           fr.node->AppendAttr(XNode::kTextAttribute);
         }
       }
@@ -700,8 +700,8 @@ typedef std::function<int(void*, size_t, std::string&)> ReadFn;
 std::string DescribeExpatError(XML_Parser p) {
   return ssprintf(
       "%s at line %lu, column %lu", XML_ErrorString(XML_GetErrorCode(p)),
-      static_cast<unsigned long>(XML_GetCurrentLineNumber(p)),
-      static_cast<unsigned long>(XML_GetCurrentColumnNumber(p)));
+      static_cast<unsigned long>(XML_GetCurrentLineNumber64(p)),
+      static_cast<unsigned long>(XML_GetCurrentColumnNumber64(p)));
 }
 
 /* The single parse loop. Reads chunks straight into expat's own buffer (no
