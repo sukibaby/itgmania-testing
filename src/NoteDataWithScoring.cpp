@@ -243,6 +243,7 @@ static void UpdateHittable(int curr_row, int& first, int& last) {
 void NoteDataWithScoring::GetActualRadarValues(
     const NoteData& in, const PlayerStageStats& pss, float song_seconds,
     RadarValues& out) {
+#if 0
   // Anybody editing this function should also examine
   // NoteDataUtil::CalculateRadarValues to make sure it handles things the
   // same way.
@@ -409,6 +410,7 @@ void NoteDataWithScoring::GetActualRadarValues(
         DEFAULT_FAIL(rc);
     }
   }
+#endif
 }
 
 /*

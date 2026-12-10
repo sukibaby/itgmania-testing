@@ -948,6 +948,7 @@ void NoteDataUtil::CalculateRadarValues(
 void NoteDataUtil::CalculateRadarValues(
     const NoteData& in, float song_seconds, const TimingData* timing,
     RadarValues& out) {
+#if 0
   // Anybody editing this function should also examine
   // NoteDataWithScoring::GetActualRadarValues to make sure it handles things
   // the same way.
@@ -1077,6 +1078,7 @@ void NoteDataUtil::CalculateRadarValues(
   // Sorry, there's not an assert here anymore for making sure all fields
   // are set.  There's a comment in the RadarCategory enum to direct
   // attention here when adding new categories. -Kyz
+#endif
 }
 
 void NoteDataUtil::RemoveHoldNotes(
