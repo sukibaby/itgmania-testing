@@ -117,10 +117,12 @@ bool NoteDataWithScoring::IsRowCompletelyJudged(
   return MinTapNoteScore(in, row, plnum) >= TNS_Miss;
 }
 
+#if 0
 namespace {
 // Return the ratio of actual combo to max combo.
 float GetActualVoltageRadarValue(
     const NoteData& in, float song_seconds, const PlayerStageStats& pss) {
+
   /* STATSMAN->m_CurStageStats.iMaxCombo is unrelated to GetNumTapNotes:
    * m_bComboContinuesBetweenSongs might be on, and the way combo is counted
    * varies depending on the mode and score keeper. Instead, let's use the
@@ -144,6 +146,7 @@ float GetActualChaosRadarValue(
   return std::clamp(float(actual_dp) / possible_dp, 0.0f, 1.0f);
 }
 }  // namespace
+#endif
 
 struct hold_status {
   int end_row_;
