@@ -22,24 +22,8 @@ void NotesLoader::GetMainAndSubTitlesFromFullTitle(
     size_t begin_index = full_title.find(sep);
     if (begin_index != std::string::npos) {
       main_title_out = Left(full_title, static_cast<int>(begin_index));
-
-            size_t subtitle_begin = begin_index + sep.size();
-
-            
-for (size_t i = 0; i < sizeof(kLeftSeps) / sizeof(kLeftSeps[0]);
-                 ++i) {
-              if (sep == kLeftSeps[i]) {
-                subtitle_begin = begin_index + 1;
-                break;  // ← exit inner loop on first match
-              }
-            }   
-
-
-
-      sub_title_out =
-          full_title.substr(subtitle_begin) ;
-
-
+      sub_title_out = full_title.substr(
+          begin_index + sep.size(), full_title_size - begin_index - sep.size());
       return;
     }
   }
