@@ -57,3 +57,4 @@
 [submodule "extern/libexpat"]
 	path = extern/libexpat
 	url = https://github.com/libexpat/libexpat
+	shallow = true
