@@ -488,9 +488,6 @@ class TrailerChecker {
   std::string tail_;
 };
 
-// expat 2.10 deprecated the int/long position getters in favor of 64-bit ones.
-// Use whichever the bundled expat provides.
-#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 10)
 inline uint64_t ExpatByteCount(XML_Parser p) {
   return static_cast<uint64_t>(XML_GetCurrentByteCount64(p));
 }
@@ -500,17 +497,6 @@ inline uint64_t ExpatLine(XML_Parser p) {
 inline uint64_t ExpatColumn(XML_Parser p) {
   return static_cast<uint64_t>(XML_GetCurrentColumnNumber64(p));
 }
-#else
-inline uint64_t ExpatByteCount(XML_Parser p) {
-  return static_cast<uint64_t>(XML_GetCurrentByteCount(p));
-}
-inline uint64_t ExpatLine(XML_Parser p) {
-  return static_cast<uint64_t>(XML_GetCurrentLineNumber(p));
-}
-inline uint64_t ExpatColumn(XML_Parser p) {
-  return static_cast<uint64_t>(XML_GetCurrentColumnNumber(p));
-}
-#endif
 
 /* Receives expat's SAX events and builds XNodes. Iterative (an explicit frame
  * stack), so document depth never touches the C++ stack.
