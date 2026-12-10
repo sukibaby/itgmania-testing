@@ -218,15 +218,15 @@ void ScreenEvaluation::Init() {
 
       FOREACH_ENUM(RadarCategory, rc) {
         switch (rc) {
-          case RadarCategory_Stream:
-          case RadarCategory_Voltage:
-          case RadarCategory_Air:
-          case RadarCategory_Freeze:
-          case RadarCategory_Chaos:
-            ss.player_[p].radar_possible_[rc] = randomf(0, 1);
-            ss.player_[p].radar_actual_[rc] =
-                randomf(0, ss.player_[p].radar_possible_[rc]);
-            break;
+          // case RadarCategory_Stream:
+          // case RadarCategory_Voltage:
+          // case RadarCategory_Air:
+          // case RadarCategory_Freeze:
+          // case RadarCategory_Chaos:
+          //   ss.player_[p].radar_possible_[rc] = randomf(0, 1);
+          //   ss.player_[p].radar_actual_[rc] =
+          //       randomf(0, ss.player_[p].radar_possible_[rc]);
+          //   break;
           case RadarCategory_TapsAndHolds:
           case RadarCategory_Jumps:
           case RadarCategory_Holds:
