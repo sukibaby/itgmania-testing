@@ -54,3 +54,6 @@
 	path = extern/googletest
 	url = https://github.com/google/googletest.git
 	shallow = true
+[submodule "extern/libexpat"]
+	path = extern/libexpat
+	url = https://github.com/libexpat/libexpat

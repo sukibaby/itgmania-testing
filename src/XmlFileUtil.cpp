@@ -1,553 +1,983 @@
 #include "XmlFileUtil.h"
 
+#include <expat.h>
+
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "LuaManager.h"
 #include "RageFile.h"
 #include "RageFileDriverMemory.h"
+#include "RageFileManager.h"
 #include "RageUtil.h"
 #include "XmlFile.h"
 #include "global.h"
 
-bool XmlFileUtil::LoadFromFileShowErrors(XNode& xml, RageFileBasic& f) {
-  std::string error;
-  std::string s;
-  if (f.Read(s) == -1) {
-    error = f.GetError();
-  } else {
-    Load(&xml, s, error);
-  }
-  if (error.empty()) {
-    return true;
-  }
-
-  std::string warning = ssprintf("XML: LoadFromFile failed: %s", error.c_str());
-  LuaHelpers::ReportScriptError(warning, "XML_PARSE_ERROR");
-  return false;
-}
-
-bool XmlFileUtil::LoadFromFileShowErrors(XNode& xml, const std::string& file) {
-  RageFile f;
-  if (!f.Open(file, RageFile::READ)) {
-    LuaHelpers::ReportScriptErrorFmt(
-        "Couldn't open %s for reading: %s", file.c_str(), f.GetError().c_str());
-    return false;
-  }
-
-  bool success = LoadFromFileShowErrors(xml, f);
-  if (!success) {
-    std::string warning =
-        ssprintf("XML: LoadFromFile failed for file: %s", file.c_str());
-    LuaHelpers::ReportScriptError(warning, "XML_PARSE_ERROR");
-  }
-  return success;
-}
-
-static const char chXMLTagOpen = '<';
-static const char chXMLTagClose = '>';
-static const char chXMLQuestion =
-    '?';  // used in checking for meta tags: "<?TAG ... ?/>"
-static const char chXMLTagPre = '/';
-static const char chXMLExclamation = '!';
-static const char chXMLDash = '-';
-
-static std::map<std::string, std::string> g_mapEntitiesToChars;
-static std::map<char, std::string> g_mapCharsToEntities;
-
-static void InitEntities() {
-  if (!g_mapEntitiesToChars.empty()) {
-    return;
-  }
-
-  static struct Entity {
-    char c_;
-    const char* entity_;
-  } const kEntityTable[] = {
-      {
-          '&',
-          "amp",
-      },
-      {
-          '\"',
-          "quot",
-      },
-      {
-          '\'',
-          "apos",
-      },
-      {
-          '<',
-          "lt",
-      },
-      {
-          '>',
-          "gt",
-      }};
-
-  for (unsigned i = 0; i < ARRAYLEN(kEntityTable); ++i) {
-    const Entity& ent = kEntityTable[i];
-    g_mapEntitiesToChars[ent.entity_] = std::string(1, ent.c_);
-    g_mapCharsToEntities[ent.c_] = ent.entity_;
-  }
-}
-
-// skip spaces
-static void tcsskip(const std::string& s, std::string::size_type& i) {
-  i = s.find_first_not_of(" \t\r\n", i);
-}
-
-// put string of (psz~end) on ps string
-static void SetString(
-    const std::string& s, int start, int end, std::string* ps,
-    bool trim = false) {
-  if (trim) {
-    while (start < end && s[start] > 0 && isspace(s[start])) {
-      start++;
-    }
-    while (end - 1 >= start && s[end - 1] > 0 && isspace(s[end - 1])) {
-      end--;
-    }
-  }
-
-  int len = end - start;
-  if (len <= 0) {
-    return;
-  }
-
-  ps->assign(s, start, len);
-}
-
-// attr1="value1" attr2='value2' attr3=value3 />
-//                                            ^- return pointer
-// Desc   : loading attribute plain xml text
-// Param  : pszAttrs - xml of attributes
-//          pi = parser information
-// Return : advanced string pointer. (error return npos)
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
 namespace {
-std::string::size_type LoadAttributes(
-    XNode* node, const std::string& xml, std::string& error_out,
-    std::string::size_type offset) {
-  while (offset < xml.size()) {
-    tcsskip(xml, offset);
-    if (offset >= xml.size()) {
-      continue;
+
+// Size of every read and write issued to the file layer, and of the buffer
+// handed to expat. Peak parser memory is this plus the DOM being built.
+const size_t kIoChunk = 64 * 1024;
+
+// expat itself is not recursive, but XNode's destructor/copy and the writer
+// below are. Cap nesting so hostile input can't overflow the stack.
+const size_t kMaxDepth = 1024;
+
+const char kChecksumPrefix[] = "<!-- crc32:";
+const char kChecksumSuffix[] = " -->";
+
+struct Crc32Table {
+  uint32_t t[8][256];
+  Crc32Table() {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) {
+        c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      }
+      t[0][i] = c;
     }
-
-    // close tag
-    if (offset < xml.size() &&
-        (xml[offset] == chXMLTagClose || xml[offset] == chXMLTagPre ||
-         xml[offset] == chXMLQuestion || xml[offset] == chXMLDash)) {
-      return offset;  // well-formed tag
-    }
-
-    // XML Attr Name
-    std::string::size_type end = xml.find_first_of(" =", offset);
-    if (end == xml.npos) {
-      // error
-      if (error_out.empty()) {
-        error_out =
-            ssprintf("<%s> attribute has error ", node->GetName().c_str());
-      }
-      return std::string::npos;
-    }
-
-    // XML Attr Name
-    std::string name;
-    SetString(xml, offset, end, &name);
-
-    // add new attribute
-    DEBUG_ASSERT(name.size());
-    XNodeValue* attr = node->AppendAttr(name);
-    offset = end;
-
-    // XML Attr Value
-    tcsskip(xml, offset);
-
-    if (offset < xml.size() && xml[offset] == '=') {
-      ++offset;
-
-      tcsskip(xml, offset);
-      if (offset >= xml.size()) {
-        continue;
-      }
-
-      // if " or '
-      // or none quote
-      char quote = xml[offset];
-      if (quote == '"' || quote == '\'') {
-        ++offset;
-        end = xml.find(quote, offset);
-      } else {
-        // XXX: This is invalid XML, should we be accepting it? -- Steve
-        // attr= value>
-        // none quote mode
-        end = xml.find_first_of(" >", offset);
-      }
-
-      if (end == xml.npos) {
-        // error
-        if (error_out.empty()) {
-          error_out = ssprintf(
-              "<%s> attribute text: couldn't find matching quote",
-              name.c_str());
-        }
-        return std::string::npos;
-      }
-
-      std::string value;
-      SetString(xml, offset, end, &value, true);
-      ReplaceEntityText(value, g_mapEntitiesToChars);
-      attr->SetValue(value);
-      offset = end;
-
-      if (quote == '"' || quote == '\'') {
-        ++offset;
+    for (uint32_t i = 0; i < 256; ++i) {
+      for (int k = 1; k < 8; ++k) {
+        t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xFF];
       }
     }
   }
+};
 
-  // not well-formed tag
-  return std::string::npos;
+// Incremental CRC-32 (IEEE, same as zlib), slice-by-8. Start with 0, feed the
+// result back in. Endian-independent.
+uint32_t Crc32Update(uint32_t crc, const void* data, size_t n) {
+  static const Crc32Table table;
+  const uint32_t (*t)[256] = table.t;
+  const unsigned char* p = static_cast<const unsigned char*>(data);
+  crc = ~crc;
+  while (n >= 8) {
+    const uint32_t a =
+        crc ^
+        (static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
+         static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24);
+    const uint32_t b =
+        static_cast<uint32_t>(p[4]) | static_cast<uint32_t>(p[5]) << 8 |
+        static_cast<uint32_t>(p[6]) << 16 | static_cast<uint32_t>(p[7]) << 24;
+    crc = t[7][a & 0xFF] ^ t[6][(a >> 8) & 0xFF] ^ t[5][(a >> 16) & 0xFF] ^
+          t[4][a >> 24] ^ t[3][b & 0xFF] ^ t[2][(b >> 8) & 0xFF] ^
+          t[1][(b >> 16) & 0xFF] ^ t[0][b >> 24];
+    p += 8;
+    n -= 8;
+  }
+  while (n-- > 0) {
+    crc = t[0][(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+  }
+  return ~crc;
 }
 
-// <TAG attr1="value1" attr2='value2' attr3=value3 >
-// </TAG>
-// or
-// <TAG />
-//        ^- return pointer
-// Desc   : load xml plain text
-// Param  : pszXml - plain xml text
-//          pi = parser information
-// Return : advanced string pointer  (error return npos)
-std::string::size_type LoadInternal(
-    XNode* p_node, const std::string& xml, std::string& error_out,
-    std::string::size_type offset) {
-  p_node->Clear();
-
-  // <
-  offset = xml.find(chXMLTagOpen, offset);
-  if (offset == std::string::npos) {
-    return std::string::npos;
+// Length of the valid UTF-8 sequence at p (1 for ASCII), or 0 if invalid.
+// Rejects overlongs, surrogates, > U+10FFFF, and U+FFFE/U+FFFF, i.e. exactly
+// what expat refuses to read back.
+size_t Utf8SequenceLength(const unsigned char* p, size_t avail) {
+  const unsigned char c = p[0];
+  size_t len;
+  uint32_t cp;
+  if (c < 0x80) {
+    return 1;
+  } else if (c >= 0xC2 && c <= 0xDF) {
+    len = 2;
+    cp = c & 0x1F;
+  } else if (c >= 0xE0 && c <= 0xEF) {
+    len = 3;
+    cp = c & 0x0F;
+  } else if (c >= 0xF0 && c <= 0xF4) {
+    len = 4;
+    cp = c & 0x07;
+  } else {
+    return 0;
   }
-
-  // </
-  if (xml[offset + 1] == chXMLTagPre) {
-    return offset;
+  if (avail < len) {
+    return 0;
   }
-
-  // <!--
-  if (!xml.compare(offset + 1, 3, "!--")) {
-    offset += 4;
-
-    // Find the close tag.
-    std::string::size_type end = xml.find("-->", offset);
-    if (end == std::string::npos) {
-      if (error_out.empty()) {
-        error_out = "Unterminated comment";
-      }
-
-      return std::string::npos;
+  for (size_t i = 1; i < len; ++i) {
+    if ((p[i] & 0xC0) != 0x80) {
+      return 0;
     }
-
-    // Skip -->.
-    offset = end + 3;
-
-    return LoadInternal(p_node, xml, error_out, offset);
+    cp = (cp << 6) | (p[i] & 0x3F);
   }
-
-  // XML Node Tag Name Open
-  offset++;
-  std::string::size_type tag_end = xml.find_first_of(" \t\r\n/>", offset);
-  std::string name;
-  SetString(xml, offset, tag_end, &name);
-  p_node->SetName(name);
-  offset = tag_end;
-
-  // Generate XML Attribute List
-  offset = LoadAttributes(p_node, xml, error_out, offset);
-  if (offset == std::string::npos) {
-    return std::string::npos;
+  if (len == 3 && cp < 0x800) {
+    return 0;
   }
-
-  // alone tag <TAG ... /> or <?TAG ... ?> or <!-- ... -->
-  // current pointer:   ^               ^              ^
-
-  if (offset < xml.size() &&
-      (xml[offset] == chXMLTagPre || xml[offset] == chXMLQuestion ||
-       xml[offset] == chXMLDash)) {
-    offset++;
-
-    // skip over 2nd dash
-    if (offset < xml.size() && xml[offset] == chXMLDash) {
-      offset++;
-    }
-
-    if (offset == xml.size() || xml[offset] != chXMLTagClose) {
-      // error: <TAG ... / >
-      if (error_out.empty()) {
-        error_out = "Element must be closed.";
-      }
-
-      // ill-formed tag
-      return std::string::npos;
-    }
-
-    // well-formed tag
-    ++offset;
-
-    // UGLY: We want to ignore all XML meta tags.  So, since the Node we
-    // just loaded is a meta tag, then Load ourself again using the rest
-    // of the file until we reach a non-meta tag.
-    if (!p_node->GetName().empty() &&
-        (p_node->GetName()[0] == chXMLQuestion ||
-         p_node->GetName()[0] == chXMLExclamation)) {
-      offset = LoadInternal(p_node, xml, error_out, offset);
-    }
-
-    return offset;
+  if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) {
+    return 0;
   }
-
-  // open/close tag <TAG ..> ... </TAG>
-  //                        ^- current pointer
-  if (p_node->GetAttr(XNode::kTextAttribute) == nullptr) {
-    // Text Value
-    ++offset;
-    std::string::size_type end = xml.find(chXMLTagOpen, offset);
-    if (end == std::string::npos) {
-      if (error_out.empty()) {
-        error_out = ssprintf(
-            "%s must be closed with </%s>", p_node->GetName().c_str(),
-            p_node->GetName().c_str());
-      }
-      // error cos not exist CloseTag </TAG>
-      return std::string::npos;
-    }
-
-    std::string value;
-    SetString(xml, offset, end, &value, true);
-
-    offset = end;
-    ReplaceEntityText(value, g_mapEntitiesToChars);
-
-    p_node->AppendAttr(XNode::kTextAttribute, value);
+  if (cp >= 0xD800 && cp <= 0xDFFF) {
+    return 0;
   }
-
-  // generate child nodes
-  while (offset < xml.size()) {
-    XNode* node = new XNode;
-
-    offset = LoadInternal(node, xml, error_out, offset);
-    if (offset == std::string::npos) {
-      delete node;
-      return offset;
-    }
-
-    if (!node->GetName().empty()) {
-      p_node->AppendChild(node);
-    } else {
-      delete node;
-    }
-
-    // open/close tag <TAG ..> ... </TAG>
-    //                             ^- current pointer
-    // CloseTag case
-    if (offset + 1 < xml.size() && xml[offset] == chXMLTagOpen &&
-        xml[offset + 1] == chXMLTagPre) {
-      // </Close>
-      offset += 2;  // C
-
-      tcsskip(xml, offset);
-      if (offset >= xml.size()) {
-        continue;
-      }
-
-      std::string::size_type end = xml.find_first_of(" >", offset);
-      if (end == std::string::npos) {
-        if (error_out.empty()) {
-          error_out = ssprintf(
-              "it must be closed with </%s>", p_node->GetName().c_str());
-        }
-        // error
-        return std::string::npos;
-      }
-
-      std::string closename;
-      SetString(xml, offset, end, &closename);
-      offset = end + 1;
-      if (closename == p_node->GetName()) {
-        // wel-formed open/close
-        // return '>' or ' ' after pointer
-        return offset;
-      } else {
-        // not welformed open/close
-        if (error_out.empty()) {
-          error_out = ssprintf(
-              "'<%s> ... </%s>' is not well-formed.", p_node->GetName().c_str(),
-              closename.c_str());
-        }
-        return std::string::npos;
-      }
-    } else  // Alone child Tag Loaded
-    {
-      if (p_node->GetAttr(XNode::kTextAttribute) == nullptr &&
-          offset < xml.size() && xml[offset] != chXMLTagOpen) {
-        // Text Value
-        std::string::size_type end = xml.find(chXMLTagOpen, offset);
-        if (end == std::string::npos) {
-          // error cos not exist CloseTag </TAG>
-          if (error_out.empty()) {
-            error_out = ssprintf(
-                "it must be closed with </%s>", p_node->GetName().c_str());
-          }
-          return std::string::npos;
-        }
-
-        std::string value;
-        SetString(xml, offset, end, &value, true);
-
-        offset = end;
-        ReplaceEntityText(value, g_mapEntitiesToChars);
-        p_node->AppendAttr(XNode::kTextAttribute, value);
-      }
-    }
+  if (cp == 0xFFFE || cp == 0xFFFF) {
+    return 0;
   }
-
-  return offset;
+  return len;
 }
 
-bool GetXMLInternal(
-    const XNode* node, RageFileBasic& f, bool write_tabs, int& tab_base) {
-#define WRITE(x) \
-  if (f.Write(x) == -1) return false
-  // tab
-  WRITE("\r\n");
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/* Fixed-size write buffer over a RageFileBasic. Every write to the file is
+ * checked (including short writes); after the first failure all further
+ * output is dropped and ok() stays false. Tracks the CRC32 and length of the
+ * bytes that actually reached the file. */
+class BufferedWriter {
+ public:
+  explicit BufferedWriter(RageFileBasic& f) : f_(f) {
+    buf_.reserve(kIoChunk + 16);
+  }
+
+  bool ok() const { return ok_; }
+  const std::string& error() const { return error_; }
+  // Only meaningful right after FlushBuffer().
+  uint32_t crc() const { return crc_; }
+  uint64_t bytes() const { return bytes_; }
+
+  void Write(const char* p, size_t n) {
+    if (!ok_ || n == 0) {
+      return;
+    }
+    if (buf_.size() + n <= kIoChunk) {
+      buf_.append(p, n);
+      return;
+    }
+    if (!FlushBuffer()) {
+      return;
+    }
+    while (n >= kIoChunk && ok_) {
+      WriteRaw(p, kIoChunk);
+      p += kIoChunk;
+      n -= kIoChunk;
+    }
+    if (n > 0 && ok_) {
+      buf_.append(p, n);
+    }
+  }
+  void Write(const char* s) { Write(s, std::strlen(s)); }
+  void Write(const std::string& s) { Write(s.data(), s.size()); }
+  void Tabs(int n) {
+    for (int i = 0; i < n; ++i) {
+      Write("\t", 1);
+    }
+  }
+
+  /* Write `s` as XML character data or an attribute value. Escapes the five
+   * predefined entities, and also makes sure what we emit can be read back by
+   * a strict parser: control characters and invalid UTF-8 (which would make
+   * the whole file unloadable) become U+FFFD, and in attributes tab/CR/LF are
+   * written as character references so they survive attribute-value
+   * normalization. */
+  void WriteEscaped(const std::string& s, bool attribute) {
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(s.data());
+    const size_t n = s.size();
+    size_t run_start = 0;
+    size_t i = 0;
+    while (i < n) {
+      const unsigned char c = p[i];
+      if (c >= 0x20 && c < 0x80 && c != '&' && c != '<' && c != '>' &&
+          c != '"' && c != '\'') {
+        ++i;
+        continue;
+      }
+      if (c >= 0x80) {
+        const size_t len = Utf8SequenceLength(p + i, n - i);
+        if (len != 0) {
+          i += len;
+          continue;
+        }
+      }
+      // Flush the pending run of safe bytes, then handle this byte.
+      Write(reinterpret_cast<const char*>(p) + run_start, i - run_start);
+      switch (c) {
+        case '&':
+          Write("&amp;");
+          break;
+        case '<':
+          Write("&lt;");
+          break;
+        case '>':
+          Write("&gt;");
+          break;
+        case '"':
+          Write("&quot;");
+          break;
+        case '\'':
+          Write("&apos;");
+          break;
+        case '\t':
+          Write(attribute ? "&#9;" : "\t");
+          break;
+        case '\n':
+          Write(attribute ? "&#10;" : "\n");
+          break;
+        case '\r':
+          Write("&#13;");
+          break;
+        default:
+          Write("\xEF\xBF\xBD");  // U+FFFD
+          break;
+      }
+      ++i;
+      run_start = i;
+    }
+    Write(reinterpret_cast<const char*>(p) + run_start, n - run_start);
+  }
+
+  bool FlushBuffer() {
+    if (ok_ && !buf_.empty()) {
+      WriteRaw(buf_.data(), buf_.size());
+      buf_.clear();
+    }
+    return ok_;
+  }
+
+ private:
+  void WriteRaw(const char* p, size_t n) {
+    const int written = f_.Write(p, n);
+    if (written < 0 || static_cast<size_t>(written) != n) {
+      ok_ = false;
+      error_ = written < 0 ? f_.GetError() : std::string("short write");
+      if (error_.empty()) {
+        error_ = "write failed";
+      }
+      return;
+    }
+    crc_ = Crc32Update(crc_, p, n);
+    bytes_ += n;
+  }
+
+  RageFileBasic& f_;
+  std::string buf_;
+  bool ok_ = true;
+  std::string error_;
+  uint32_t crc_ = 0;
+  uint64_t bytes_ = 0;
+};
+
+// Same layout the old writer produced (CRLF line breaks, tab indentation,
+// single-quoted attributes), minus the per-node temporary strings.
+void WriteNode(
+    const XNode* node, BufferedWriter& w, bool write_tabs, int& tab_base) {
+  w.Write("\r\n");
   if (write_tabs) {
-    for (int i = 0; i < tab_base; i++) {
-      WRITE("\t");
-    }
+    w.Tabs(tab_base);
   }
 
-  // <TAG
-  WRITE("<");
-  WRITE(node->GetName());
+  w.Write("<");
+  w.Write(node->GetName());
 
-  // <TAG Attr1="Val1"
+  std::string value;  // reused across attributes
   FOREACH_CONST_Attr(node, p) {
     if (p->first == XNode::kTextAttribute) {
       continue;
     }
-    std::string attr(p->second->GetValue<std::string>());
-    ReplaceEntityText(attr, g_mapCharsToEntities);
-    WRITE(" ");
-    WRITE(p->first);
-    WRITE("='");
-    WRITE(attr);
-    WRITE("'");
+    value.clear();
+    p->second->GetValue(value);
+    w.Write(" ");
+    w.Write(p->first);
+    w.Write("='");
+    w.WriteEscaped(value, true);
+    w.Write("'");
   }
 
-  if (node->ChildrenEmpty() &&
-      node->GetAttr(XNode::kTextAttribute) == nullptr) {
-    // <TAG Attr1="Val1"/> alone tag
-    WRITE("/>");
-  } else {
-    // <TAG Attr1="Val1"> and get child
-    WRITE(">");
+  const XNodeValue* text = node->GetAttr(XNode::kTextAttribute);
+  if (node->ChildrenEmpty() && text == nullptr) {
+    w.Write("/>");
+    return;
+  }
 
-    if (!node->ChildrenEmpty()) {
-      tab_base++;
+  w.Write(">");
+  if (!node->ChildrenEmpty()) {
+    tab_base++;
+  }
+
+  FOREACH_CONST_Child(node, child) {
+    WriteNode(child, w, write_tabs, tab_base);
+    if (!w.ok()) {
+      return;
     }
+  }
 
-    FOREACH_CONST_Child(
-        node, p) if (!GetXMLInternal(p, f, write_tabs, tab_base)) return false;
-
-    // Text Value
-    const XNodeValue* text = node->GetAttr(XNode::kTextAttribute);
-    if (text != nullptr) {
+  if (text != nullptr) {
+    value.clear();
+    text->GetValue(value);
+    // The loader gives every non-self-closing element an (often empty) text
+    // attribute; don't emit a blank indented line for those.
+    if (!value.empty() || node->ChildrenEmpty()) {
       if (!node->ChildrenEmpty()) {
-        WRITE("\r\n");
+        w.Write("\r\n");
         if (write_tabs) {
-          for (int i = 0; i < tab_base; i++) {
-            WRITE("\t");
+          w.Tabs(tab_base);
+        }
+      }
+      w.WriteEscaped(value, false);
+    }
+  }
+
+  if (!node->ChildrenEmpty()) {
+    w.Write("\r\n");
+    if (write_tabs) {
+      w.Tabs(tab_base - 1);
+    }
+  }
+  w.Write("</");
+  w.Write(node->GetName());
+  w.Write(">");
+
+  if (!node->ChildrenEmpty()) {
+    tab_base--;
+  }
+}
+
+struct WriteResult {
+  uint32_t crc = 0;
+  uint64_t bytes = 0;
+  std::string error;
+};
+
+// Stream the whole document to f. Returns false on any failed write/flush.
+bool WriteDocument(
+    const XNode* node, RageFileBasic& f, const std::string& stylesheet,
+    bool write_tabs, bool checksum, WriteResult* result) {
+  BufferedWriter w(f);
+  w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
+  if (!stylesheet.empty()) {
+    w.Write("<?xml-stylesheet type=\"text/xsl\" href=\"");
+    w.WriteEscaped(stylesheet, true);
+    w.Write("\"?>\n");
+  }
+  int tab_base = 0;
+  WriteNode(node, w, write_tabs, tab_base);
+  w.Write("\n");
+
+  if (checksum && w.FlushBuffer()) {
+    char trailer[64];
+    std::snprintf(
+        trailer, sizeof(trailer), "%s%08x%s\n", kChecksumPrefix,
+        static_cast<unsigned>(w.crc()), kChecksumSuffix);
+    w.Write(trailer);
+  }
+
+  bool ok = w.FlushBuffer();
+  if (ok && f.Flush() == -1) {
+    ok = false;
+    if (result != nullptr) {
+      result->error = f.GetError();
+    }
+  }
+  if (result != nullptr) {
+    if (!w.ok()) {
+      result->error = w.error();
+    }
+    result->crc = w.crc();
+    result->bytes = w.bytes();
+  }
+  return ok && w.ok();
+}
+
+// Re-read `path` and compare length and CRC32 against what was written.
+bool VerifyWrittenFile(
+    const std::string& path, const WriteResult& expected, std::string& error) {
+  RageFile f;
+  if (!f.Open(path, RageFile::READ)) {
+    error = "couldn't reopen for verification: " + f.GetError();
+    return false;
+  }
+  std::vector<char> buf(kIoChunk);
+  uint32_t crc = 0;
+  uint64_t total = 0;
+  for (;;) {
+    const int n = f.Read(buf.data(), buf.size());
+    if (n < 0) {
+      error = "read error during verification: " + f.GetError();
+      return false;
+    }
+    if (n == 0) {
+      break;
+    }
+    crc = Crc32Update(crc, buf.data(), static_cast<size_t>(n));
+    total += static_cast<uint64_t>(n);
+  }
+  if (total != expected.bytes || crc != expected.crc) {
+    error = ssprintf(
+        "verification failed: wrote %llu bytes (crc %08x), read back %llu "
+        "bytes (crc %08x)",
+        static_cast<unsigned long long>(expected.bytes),
+        static_cast<unsigned>(expected.crc),
+        static_cast<unsigned long long>(total), static_cast<unsigned>(crc));
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/* Verifies the optional trailing "<!-- crc32:XXXXXXXX -->" comment without
+ * buffering the file: only the last few bytes are held back from the running
+ * CRC, so when the stream ends the trailer is in `tail_` and the CRC of
+ * everything before it is already known. */
+class TrailerChecker {
+ public:
+  void Update(const void* data, size_t n) {
+    tail_.append(static_cast<const char*>(data), n);
+    if (tail_.size() > kTailSize) {
+      const size_t drop = tail_.size() - kTailSize;
+      crc_ = Crc32Update(crc_, tail_.data(), drop);
+      tail_.erase(0, drop);
+    }
+  }
+
+  // True if there is no trailer or it matches. Files without a trailer
+  // (older saves, hand-written XML) are accepted unverified.
+  bool Check(std::string& error) const {
+    const size_t prefix_len = sizeof(kChecksumPrefix) - 1;
+    const size_t suffix_len = sizeof(kChecksumSuffix) - 1;
+    const size_t pos = tail_.rfind(kChecksumPrefix);
+    if (pos == std::string::npos) {
+      return true;
+    }
+    const size_t hex = pos + prefix_len;
+    if (tail_.size() < hex + 8 + suffix_len ||
+        tail_.compare(hex + 8, suffix_len, kChecksumSuffix) != 0) {
+      return true;
+    }
+    for (size_t i = 0; i < 8; ++i) {
+      if (!std::isxdigit(static_cast<unsigned char>(tail_[hex + i]))) {
+        return true;
+      }
+    }
+    for (size_t i = hex + 8 + suffix_len; i < tail_.size(); ++i) {
+      if (!std::isspace(static_cast<unsigned char>(tail_[i]))) {
+        return true;  // the comment isn't the last thing in the file
+      }
+    }
+    const uint32_t expected = static_cast<uint32_t>(
+        std::strtoul(tail_.substr(hex, 8).c_str(), nullptr, 16));
+    const uint32_t actual = Crc32Update(crc_, tail_.data(), pos);
+    if (expected != actual) {
+      error = ssprintf(
+          "checksum mismatch (stored %08x, computed %08x): file is corrupt "
+          "or was truncated",
+          static_cast<unsigned>(expected), static_cast<unsigned>(actual));
+      return false;
+    }
+    return true;
+  }
+
+ private:
+  static const size_t kTailSize = 64;
+  uint32_t crc_ = 0;
+  std::string tail_;
+};
+
+/* Receives expat's SAX events and builds XNodes. Iterative (an explicit frame
+ * stack), so document depth never touches the C++ stack.
+ *
+ * Whole-document mode: the root element fills `root` itself and the tree is
+ * built in full.
+ * Streaming mode: elements shallower than stream_depth are only tracked, not
+ * built; each element at stream_depth is built, handed to the callback, and
+ * freed.
+ *
+ * Text rules (compatible with the old parser): the node's text is the first
+ * non-empty, whitespace-trimmed run of character data, stored in
+ * XNode::kTextAttribute. Elements written as <a></a> additionally get an
+ * empty text attribute (as before); <a/> does not. Comments, processing
+ * instructions and the DOCTYPE are ignored. */
+class XmlBuilder {
+ public:
+  XmlBuilder(
+      XNode* root, int stream_depth, const XmlFileUtil::NodeCallback* callback)
+      : root_(root), stream_depth_(stream_depth), callback_(callback) {}
+
+  ~XmlBuilder() {
+    for (size_t i = 0; i < frames_.size(); ++i) {
+      if (frames_[i].owned) {
+        delete frames_[i].node;
+      }
+    }
+  }
+
+  void Attach(XML_Parser parser) {
+    parser_ = parser;
+    XML_SetUserData(parser, this);
+    XML_SetElementHandler(parser, &StartThunk, &EndThunk);
+    XML_SetCharacterDataHandler(parser, &TextThunk);
+  }
+
+  bool failed() const { return failed_; }
+  bool stopped_by_callback() const { return stopped_; }
+  const std::string& error() const { return error_; }
+
+ private:
+  struct Frame {
+    XNode* node = nullptr;  // null: ancestor above stream_depth, not built
+    bool owned = false;     // we must delete it (streamed record)
+    bool need_text = true;  // no text attribute stored yet
+    std::string text;       // pending character data
+  };
+
+  static void XMLCALL
+  StartThunk(void* ud, const XML_Char* name, const XML_Char** atts) {
+    static_cast<XmlBuilder*>(ud)->Start(name, atts);
+  }
+  static void XMLCALL EndThunk(void* ud, const XML_Char* name) {
+    static_cast<XmlBuilder*>(ud)->End(name);
+  }
+  static void XMLCALL TextThunk(void* ud, const XML_Char* s, int len) {
+    static_cast<XmlBuilder*>(ud)->Text(s, len);
+  }
+
+  bool Aborted() const { return failed_ || stopped_; }
+
+  void Fail(const std::string& message) {
+    if (error_.empty()) {
+      error_ = message;
+    }
+    failed_ = true;
+    XML_StopParser(parser_, XML_FALSE);
+  }
+
+  static bool IsSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+  }
+
+  // Store the pending text as the node's text if it's non-empty after
+  // trimming. Called when a child starts and when the element ends.
+  void FinalizeText(Frame& fr) {
+    if (fr.node == nullptr || !fr.need_text) {
+      return;
+    }
+    size_t end = fr.text.size();
+    while (end > 0 && IsSpace(fr.text[end - 1])) {
+      --end;
+    }
+    if (end > 0) {
+      fr.text.resize(end);
+      fr.node->AppendAttr(XNode::kTextAttribute)->SetValue(fr.text);
+      fr.need_text = false;
+    }
+    fr.text.clear();
+    if (fr.text.capacity() > kIoChunk) {
+      std::string().swap(fr.text);
+    }
+  }
+
+  void Start(const XML_Char* name, const XML_Char** atts) {
+    if (Aborted()) {
+      return;
+    }
+    try {
+      const size_t depth = frames_.size();
+      if (depth >= kMaxDepth) {
+        Fail("elements are nested too deeply");
+        return;
+      }
+      if (!frames_.empty()) {
+        FinalizeText(frames_.back());
+      }
+
+      const bool streaming = callback_ != nullptr;
+      const bool build = !streaming || static_cast<int>(depth) >= stream_depth_;
+
+      XNode* parent = frames_.empty() ? nullptr : frames_.back().node;
+      Frame fr;
+      if (build) {
+        if (!streaming && depth == 0) {
+          fr.node = root_;
+          fr.node->Clear();
+          fr.node->SetName(name);
+        } else {
+          fr.node = new XNode(std::string(name));
+          if (parent != nullptr) {
+            parent->AppendChild(fr.node);  // parent owns it
+          } else {
+            fr.owned = true;  // streamed record root: we own it
           }
         }
       }
-      std::string s;
-      text->GetValue(s);
-      ReplaceEntityText(s, g_mapCharsToEntities);
-      WRITE(s);
-    }
+      frames_.push_back(std::move(fr));
 
-    // </TAG> CloseTag
-    if (!node->ChildrenEmpty()) {
-      WRITE("\r\n");
-      if (write_tabs) {
-        for (int i = 0; i < tab_base - 1; i++) {
-          WRITE("\t");
+      XNode* node = frames_.back().node;
+      if (node != nullptr) {
+        for (const XML_Char** a = atts; a[0] != nullptr; a += 2) {
+          node->AppendAttr(a[0])->SetValue(std::string(a[1]));
         }
       }
-    }
-    WRITE("</");
-    WRITE(node->GetName());
-    WRITE(">");
-
-    if (!node->ChildrenEmpty()) {
-      tab_base--;
+    } catch (...) {
+      Fail("out of memory or internal error while building the tree");
     }
   }
-  return true;
-#undef WRITE
+
+  void End(const XML_Char*) {
+    if (Aborted() || frames_.empty()) {
+      return;
+    }
+    try {
+      Frame& fr = frames_.back();
+      if (fr.node != nullptr) {
+        FinalizeText(fr);
+        /* For <a/> expat reports the end event with a byte count of 0 (there
+         * is no end tag in the input); for <a></a> it is the length of
+         * "</a>". */
+        if (fr.node->GetAttr(XNode::kTextAttribute) == nullptr &&
+            XML_GetCurrentByteCount(parser_) != 0) {
+          fr.node->AppendAttr(XNode::kTextAttribute);
+        }
+      }
+
+      if (fr.owned) {
+        std::unique_ptr<XNode> record(fr.node);
+        fr.node = nullptr;
+        fr.owned = false;
+        frames_.pop_back();
+        if (!(*callback_)(*record)) {
+          stopped_ = true;
+          XML_StopParser(parser_, XML_FALSE);
+        }
+        return;
+      }
+      frames_.pop_back();
+    } catch (...) {
+      Fail("exception while finishing an element");
+    }
+  }
+
+  void Text(const XML_Char* s, int len) {
+    if (Aborted() || frames_.empty()) {
+      return;
+    }
+    Frame& fr = frames_.back();
+    if (fr.node == nullptr || !fr.need_text) {
+      return;
+    }
+    try {
+      if (fr.text.empty()) {  // drop leading whitespace
+        while (len > 0 && IsSpace(*s)) {
+          ++s;
+          --len;
+        }
+      }
+      if (len > 0) {
+        fr.text.append(s, static_cast<size_t>(len));
+      }
+    } catch (...) {
+      Fail("out of memory while reading text");
+    }
+  }
+
+  XNode* root_;
+  int stream_depth_;
+  const XmlFileUtil::NodeCallback* callback_;
+  XML_Parser parser_ = nullptr;
+  std::vector<Frame> frames_;
+  std::string error_;
+  bool failed_ = false;
+  bool stopped_ = false;
+};
+
+// Returns bytes read, 0 at end of input, or -1 on error (with `error` set).
+typedef std::function<int(void*, size_t, std::string&)> ReadFn;
+
+std::string DescribeExpatError(XML_Parser p) {
+  return ssprintf(
+      "%s at line %lu, column %lu", XML_ErrorString(XML_GetErrorCode(p)),
+      static_cast<unsigned long>(XML_GetCurrentLineNumber(p)),
+      static_cast<unsigned long>(XML_GetCurrentColumnNumber(p)));
 }
+
+/* The single parse loop. Reads chunks straight into expat's own buffer (no
+ * intermediate copy), updates the trailer checker, and feeds expat. `root` is
+ * used in whole-document mode; `callback`/`depth` in streaming mode. */
+bool ParseSource(
+    const ReadFn& read, XNode* root, const XmlFileUtil::NodeCallback* callback,
+    int depth, std::string& error_out) {
+  XML_Parser parser = XML_ParserCreate(nullptr);
+  if (parser == nullptr) {
+    error_out = "couldn't create XML parser (out of memory)";
+    return false;
+  }
+
+  XmlBuilder builder(root, depth, callback);
+  builder.Attach(parser);
+  TrailerChecker trailer;
+
+  bool ok = true;
+  std::string error;
+  for (;;) {
+    void* buf = XML_GetBuffer(parser, static_cast<int>(kIoChunk));
+    if (buf == nullptr) {
+      error = "out of memory while reading XML";
+      ok = false;
+      break;
+    }
+    std::string read_error;
+    const int n = read(buf, kIoChunk, read_error);
+    if (n < 0) {
+      error = read_error.empty() ? std::string("read error") : read_error;
+      ok = false;
+      break;
+    }
+    trailer.Update(buf, static_cast<size_t>(n));
+
+    const bool final_chunk = (n == 0);
+    if (XML_ParseBuffer(parser, n, final_chunk) == XML_STATUS_ERROR) {
+      if (builder.stopped_by_callback() && !builder.failed()) {
+        XML_ParserFree(parser);
+        return true;  // callback asked to stop; not an error
+      }
+      error = builder.failed() && !builder.error().empty()
+                  ? builder.error()
+                  : DescribeExpatError(parser);
+      ok = false;
+      break;
+    }
+    if (final_chunk) {
+      break;
+    }
+  }
+  XML_ParserFree(parser);
+
+  if (ok) {
+    ok = trailer.Check(error);
+  }
+  if (!ok) {
+    error_out = error;
+  }
+  return ok;
+}
+
+bool LoadFromStream(XNode& xml, RageFileBasic& f, std::string& error) {
+  ReadFn read = [&f](void* buf, size_t n, std::string& err) -> int {
+    const int r = f.Read(buf, n);
+    if (r < 0) {
+      err = f.GetError();
+    }
+    return r;
+  };
+  if (!ParseSource(read, &xml, nullptr, 0, error)) {
+    xml.Clear();
+    return false;
+  }
+  return true;
+}
+
+bool LoadFromPath(XNode& xml, const std::string& file, std::string& error) {
+  RageFile f;
+  if (!f.Open(file, RageFile::READ)) {
+    error = ssprintf(
+        "Couldn't open %s for reading: %s", file.c_str(), f.GetError().c_str());
+    return false;
+  }
+  return LoadFromStream(xml, f, error);
+}
+
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Public API: loading
+// ---------------------------------------------------------------------------
+
+bool XmlFileUtil::LoadFromFileShowErrors(XNode& xml, RageFileBasic& f) {
+  std::string error;
+  if (LoadFromStream(xml, f, error)) {
+    return true;
+  }
+  LuaHelpers::ReportScriptError(
+      ssprintf("XML: LoadFromFile failed: %s", error.c_str()),
+      "XML_PARSE_ERROR");
+  return false;
+}
+
+bool XmlFileUtil::LoadFromFileShowErrors(XNode& xml, const std::string& file) {
+  std::string error;
+  if (LoadFromPath(xml, file, error)) {
+    return true;
+  }
+
+  // The main file is missing, unreadable, ill-formed or failed its checksum.
+  // Fall back to the previous version if SaveToFileAtomic left one.
+  const std::string backup = file + ".bak";
+  if (FILEMAN->DoesFileExist(backup)) {
+    std::string backup_error;
+    if (LoadFromPath(xml, backup, backup_error)) {
+      LuaHelpers::ReportScriptError(
+          ssprintf(
+              "XML: %s could not be loaded (%s); recovered from %s",
+              file.c_str(), error.c_str(), backup.c_str()),
+          "XML_PARSE_ERROR");
+      return true;
+    }
+  }
+
+  LuaHelpers::ReportScriptError(
+      ssprintf(
+          "XML: LoadFromFile failed for file: %s: %s", file.c_str(),
+          error.c_str()),
+      "XML_PARSE_ERROR");
+  return false;
+}
 
 void XmlFileUtil::Load(
     XNode* node, const std::string& xml, std::string& error_out) {
-  InitEntities();
-  LoadInternal(node, xml, error_out, 0);
+  size_t pos = 0;
+  ReadFn read = [&xml, &pos](void* buf, size_t n, std::string&) -> int {
+    const size_t k = std::min(n, xml.size() - pos);
+    if (k > 0) {
+      std::memcpy(buf, xml.data() + pos, k);
+    }
+    pos += k;
+    return static_cast<int>(k);
+  };
+  std::string error;
+  if (!ParseSource(read, node, nullptr, 0, error)) {
+    node->Clear();
+    error_out = error;
+  }
 }
+
+bool XmlFileUtil::LoadStreaming(
+    RageFileBasic& f, int depth, const NodeCallback& on_node,
+    std::string& error_out) {
+  ReadFn read = [&f](void* buf, size_t n, std::string& err) -> int {
+    const int r = f.Read(buf, n);
+    if (r < 0) {
+      err = f.GetError();
+    }
+    return r;
+  };
+  return ParseSource(read, nullptr, &on_node, depth < 0 ? 0 : depth, error_out);
+}
+
+bool XmlFileUtil::LoadStreamingFromFile(
+    const std::string& file, int depth, const NodeCallback& on_node,
+    std::string& error_out) {
+  RageFile f;
+  if (!f.Open(file, RageFile::READ)) {
+    error_out = ssprintf(
+        "Couldn't open %s for reading: %s", file.c_str(), f.GetError().c_str());
+    return false;
+  }
+  return LoadStreaming(f, depth, on_node, error_out);
+}
+
+// ---------------------------------------------------------------------------
+// Public API: saving
+// ---------------------------------------------------------------------------
 
 std::string XmlFileUtil::GetXML(const XNode* node) {
   RageFileObjMem f;
+  BufferedWriter w(f);
   int tab_base = 0;
-  InitEntities();
-  GetXMLInternal(node, f, true, tab_base);
+  WriteNode(node, w, true, tab_base);
+  w.FlushBuffer();
   return f.GetString();
 }
 
 bool XmlFileUtil::SaveToFile(
     const XNode* node, RageFileBasic& f, const std::string& stylesheet,
     bool write_tabs) {
-  f.PutLine("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>");
-  if (!stylesheet.empty()) {
-    f.PutLine(
-        "<?xml-stylesheet type=\"text/xsl\" href=\"" + stylesheet + "\"?>");
-  }
-  int tab_base = 0;
-  InitEntities();
-  if (!GetXMLInternal(node, f, write_tabs, tab_base)) {
-    return false;
-  }
-  f.PutLine("");
-  if (f.Flush() == -1) {
-    return false;
-  }
-  return true;
+  WriteResult result;
+  return WriteDocument(node, f, stylesheet, write_tabs, false, &result);
 }
 
 bool XmlFileUtil::SaveToFile(
     const XNode* node, const std::string& file, const std::string& stylesheet,
     bool write_tabs) {
-  RageFile f;
-  if (!f.Open(file, RageFile::WRITE)) {
-    LuaHelpers::ReportScriptErrorFmt(
-        "Couldn't open %s for writing: %s", file.c_str(), f.GetError().c_str());
-    return false;
+  SaveOptions options;
+  options.stylesheet = stylesheet;
+  options.write_tabs = write_tabs;
+  options.keep_backup = false;  // don't litter .bak files unless asked
+  return SaveToFileAtomic(node, file, options);
+}
+
+bool XmlFileUtil::SaveToFileAtomic(
+    const XNode* node, const std::string& file, const SaveOptions& options) {
+  const std::string tmp = file + ".tmp";
+  const std::string backup = file + ".bak";
+
+  // 1. Stream the document into the temp file, checking every write.
+  WriteResult result;
+  {
+    RageFile f;
+    if (!f.Open(tmp, RageFile::WRITE)) {
+      LuaHelpers::ReportScriptErrorFmt(
+          "Couldn't open %s for writing: %s", tmp.c_str(),
+          f.GetError().c_str());
+      return false;
+    }
+    const bool ok = WriteDocument(
+        node, f, options.stylesheet, options.write_tabs, options.checksum,
+        &result);
+    f.Close();
+    if (!ok) {
+      LuaHelpers::ReportScriptErrorFmt(
+          "Error writing %s: %s", tmp.c_str(), result.error.c_str());
+      FILEMAN->Remove(tmp);
+      return false;
+    }
   }
 
-  return SaveToFile(node, f, stylesheet, write_tabs);
+  // 2. Make sure what reached the disk is what we wrote.
+  if (options.verify_after_write) {
+    std::string error;
+    if (!VerifyWrittenFile(tmp, result, error)) {
+      LuaHelpers::ReportScriptErrorFmt(
+          "Error saving %s: %s", file.c_str(), error.c_str());
+      FILEMAN->Remove(tmp);
+      return false;
+    }
+  }
+
+  // 3. Swap it into place. The old file is only ever removed after the new
+  //    one is complete, and is kept as .bak if requested.
+  const bool had_original = FILEMAN->DoesFileExist(file);
+  bool have_backup = false;
+  if (had_original && options.keep_backup) {
+    FILEMAN->Remove(backup);
+    have_backup = FILEMAN->Move(file, backup);
+    if (!have_backup) {
+      LuaHelpers::ReportScriptErrorFmt(
+          "Couldn't back up %s; saving anyway", file.c_str());
+    }
+  }
+
+  bool moved = FILEMAN->Move(tmp, file);
+  if (!moved && !have_backup && FILEMAN->DoesFileExist(file)) {
+    // Some filesystems won't rename over an existing file.
+    FILEMAN->Remove(file);
+    moved = FILEMAN->Move(tmp, file);
+  }
+  if (!moved) {
+    if (have_backup) {
+      FILEMAN->Move(backup, file);  // put the old version back
+      FILEMAN->Remove(tmp);
+    }
+    // Otherwise leave the complete temp file in place so the data isn't lost.
+    LuaHelpers::ReportScriptErrorFmt(
+        "Couldn't move %s to %s; the new data is still in %s", tmp.c_str(),
+        file.c_str(), tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 #include "LuaReference.h"
