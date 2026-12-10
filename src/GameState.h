@@ -71,8 +71,8 @@ class GameState {
   void SavePlayerProfiles();
   void SavePlayerProfile(PlayerNumber pn);
   bool HaveProfileToLoad(PlayerNumber pn) const;
-  bool HaveProfileToLoad() const;
-  bool HaveProfileToSave() const;
+  bool HaveProfileToLoad();
+  bool HaveProfileToSave();
   void SaveLocalData();
   void AddStageToPlayer(PlayerNumber pn);
   void LoadCurrentSettingsFromProfile(PlayerNumber pn);
@@ -84,7 +84,7 @@ class GameState {
   void SaveCurrentSettingsToProfile(PlayerNumber pn);
   Song* GetDefaultSong() const;
 
-  bool CanSafelyEnterGameplay(std::string& reason) const;
+  bool CanSafelyEnterGameplay(std::string& reason);
   void SetCompatibleStylesForPlayers();
   void ForceSharedSidesMatch();
   void ForceOtherPlayersToCompatibleSteps(PlayerNumber main);
@@ -128,7 +128,7 @@ class GameState {
   bool ChangePreferredCourseDifficultyAndStepsType(
       PlayerNumber pn, CourseDifficulty cd, StepsType st);
   bool ChangePreferredCourseDifficulty(PlayerNumber pn, int dir);
-  bool IsCourseDifficultyShown(CourseDifficulty cd) const;
+  bool IsCourseDifficultyShown(CourseDifficulty cd);
   Difficulty GetClosestShownDifficulty(PlayerNumber pn) const;
   Difficulty GetEasiestStepsDifficulty() const;
   Difficulty GetHardestStepsDifficulty() const;
@@ -179,7 +179,7 @@ class GameState {
   /**
    * @brief Set the master player number.
    * @param p the master player number. */
-  void SetMasterPlayerNumber(PlayerNumber p);
+  void SetMasterPlayerNumber(const PlayerNumber p);
 
   /**
    * @brief Retrieve the present timing data being processed.
@@ -351,16 +351,15 @@ class GameState {
    * Note: any mode that wants to use this must set it explicitly. */
   bool did_mode_change_note_skin_;
 
-  void GetDefaultPlayerOptions(PlayerOptions& po) const;
-  void GetDefaultSongOptions(SongOptions& so) const;
+  void GetDefaultPlayerOptions(PlayerOptions& po);
+  void GetDefaultSongOptions(SongOptions& so);
   void ResetToDefaultSongOptions(ModsLevel l);
-  void ApplyPreferredModifiers(PlayerNumber pn, const std::string& modifiers);
-  void ApplyStageModifiers(PlayerNumber pn, const std::string& modifiers);
+  void ApplyPreferredModifiers(PlayerNumber pn, std::string modifiers);
+  void ApplyStageModifiers(PlayerNumber pn, std::string modifiers);
   void ClearStageModifiersIllegalForCourse();
 
-  bool CurrentOptionsDisqualifyPlayer(PlayerNumber pn) const;
-  bool PlayerIsUsingModifier(
-      PlayerNumber pn, const std::string& modifier) const;
+  bool CurrentOptionsDisqualifyPlayer(PlayerNumber pn);
+  bool PlayerIsUsingModifier(PlayerNumber pn, const std::string& modifier);
 
   FailType GetPlayerFailType(const PlayerState* player_state) const;
   FailType GetPlayerFailType(PlayerNumber pn) const {
@@ -408,7 +407,7 @@ class GameState {
   int num_times_through_attract_;  // negative means play regardless of
                                    // m_iAttractSoundFrequency setting
   bool IsTimeToPlayAttractSounds() const;
-  void VisitAttractScreen(const std::string& screen_name);
+  void VisitAttractScreen(const std::string screen_name);
 
   // PlayerState
   /** @brief Allow access to each player's PlayerState. */
@@ -443,11 +442,11 @@ class GameState {
   BroadcastOnChange<StepsType> edit_source_;
   BroadcastOnChange<int> edit_course_entry_index_;
   BroadcastOnChange<std::string> edit_local_profile_id_;
-  Profile* GetEditLocalProfile() const;
+  Profile* GetEditLocalProfile();
 
   // Workout stuff
-  float GetGoalPercentComplete(PlayerNumber pn) const;
-  bool IsGoalComplete(PlayerNumber pn) const {
+  float GetGoalPercentComplete(PlayerNumber pn);
+  bool IsGoalComplete(PlayerNumber pn) {
     return GetGoalPercentComplete(pn) >= 1;
   }
 
@@ -455,7 +454,7 @@ class GameState {
 
   // Autogen stuff.  This should probably be moved to its own singleton or
   // something when autogen is generalized and more customizable. -Kyz
-  float GetAutoGenFarg(size_t i) const {
+  float GetAutoGenFarg(size_t i) {
     if (i >= autogen_fargs_.size()) {
       return 0.0f;
     }

@@ -224,7 +224,7 @@ PlayerNumber GameState::GetMasterPlayerNumber() const {
   return this->master_player_number_;
 }
 
-void GameState::SetMasterPlayerNumber(PlayerNumber p) {
+void GameState::SetMasterPlayerNumber(const PlayerNumber p) {
   this->master_player_number_ = p;
 }
 
@@ -672,12 +672,12 @@ bool GameState::HaveProfileToLoad(PlayerNumber pn) const {
          !PROFILEMAN->default_local_profile_id_[pn].Get().empty();
 }
 
-bool GameState::HaveProfileToLoad() const {
+bool GameState::HaveProfileToLoad() {
   FOREACH_HumanPlayer(pn) if (HaveProfileToLoad(pn)) return true;
   return false;
 }
 
-bool GameState::HaveProfileToSave() const {
+bool GameState::HaveProfileToSave() {
   FOREACH_HumanPlayer(pn) if (PROFILEMAN->IsPersistentProfile(pn)) return true;
   return false;
 }
@@ -948,7 +948,7 @@ void GameState::SaveCurrentSettingsToProfile(PlayerNumber pn) {
   }
 }
 
-bool GameState::CanSafelyEnterGameplay(std::string& reason) const {
+bool GameState::CanSafelyEnterGameplay(std::string& reason) {
   if (!IsCourseMode()) {
     const Song* song = cur_song_;
     if (song == nullptr) {
@@ -1202,7 +1202,7 @@ void GameState::ResetStageStatistics() {
     FOREACH_PlayerNumber(p) {
       bool first_song = current_stage_index_ == 0;
       if (first_song) {
-        const Profile* profile = PROFILEMAN->GetProfile(p);
+        Profile* profile = PROFILEMAN->GetProfile(p);
         STATSMAN->cur_stage_stats_.player_[p].cur_combo_ =
             profile->current_combo_;
       } else {
@@ -1846,7 +1846,7 @@ StageResult GameState::GetStageResult(PlayerNumber pn) const {
   return win;
 }
 
-void GameState::GetDefaultPlayerOptions(PlayerOptions& po) const {
+void GameState::GetDefaultPlayerOptions(PlayerOptions& po) {
   po.Init();
   po.FromString(PREFSMAN->default_modifiers_);
   po.FromString(CommonMetrics::DEFAULT_MODIFIERS);
@@ -1855,7 +1855,7 @@ void GameState::GetDefaultPlayerOptions(PlayerOptions& po) const {
   }
 }
 
-void GameState::GetDefaultSongOptions(SongOptions& so) const {
+void GameState::GetDefaultSongOptions(SongOptions& so) {
   so.Init();
   so.FromString(PREFSMAN->default_modifiers_);
   so.FromString(CommonMetrics::DEFAULT_MODIFIERS);
@@ -1868,13 +1868,12 @@ void GameState::ResetToDefaultSongOptions(ModsLevel l) {
 }
 
 void GameState::ApplyPreferredModifiers(
-    PlayerNumber pn, const std::string& modifiers) {
+    PlayerNumber pn, std::string modifiers) {
   player_state_[pn]->player_options_.FromString(ModsLevel_Preferred, modifiers);
   song_options_.FromString(ModsLevel_Preferred, modifiers);
 }
 
-void GameState::ApplyStageModifiers(
-    PlayerNumber pn, const std::string& modifiers) {
+void GameState::ApplyStageModifiers(PlayerNumber pn, std::string modifiers) {
   player_state_[pn]->player_options_.FromString(ModsLevel_Stage, modifiers);
   song_options_.FromString(ModsLevel_Stage, modifiers);
 }
@@ -1885,7 +1884,7 @@ void GameState::ClearStageModifiersIllegalForCourse() {
       ResetSavedPrefsInvalidForCourse);
 }
 
-bool GameState::CurrentOptionsDisqualifyPlayer(PlayerNumber pn) const {
+bool GameState::CurrentOptionsDisqualifyPlayer(PlayerNumber pn) {
   if (!PREFSMAN->disqualification_) {
     return false;
   }
@@ -2433,7 +2432,7 @@ bool GameState::IsTimeToPlayAttractSounds() const {
   return false;
 }
 
-void GameState::VisitAttractScreen(const std::string& screen_name) {
+void GameState::VisitAttractScreen(const std::string screen_name) {
   if (screen_name == CommonMetrics::FIRST_ATTRACT_SCREEN.GetValue()) {
     num_times_through_attract_++;
   }
@@ -2545,7 +2544,7 @@ bool GameState::ChangePreferredCourseDifficulty(PlayerNumber pn, int dir) {
   return ChangePreferredCourseDifficulty(pn, cd);
 }
 
-bool GameState::IsCourseDifficultyShown(CourseDifficulty cd) const {
+bool GameState::IsCourseDifficultyShown(CourseDifficulty cd) {
   const std::vector<CourseDifficulty>& v =
       CommonMetrics::COURSE_DIFFICULTIES_TO_SHOW.GetValue();
   return find(v.begin(), v.end(), cd) != v.end();
@@ -2600,7 +2599,7 @@ Premium GameState::GetPremium() const {
   return DISABLE_PREMIUM_IN_EVENT_MODE ? Premium_Off : g_Premium;
 }
 
-float GameState::GetGoalPercentComplete(PlayerNumber pn) const {
+float GameState::GetGoalPercentComplete(PlayerNumber pn) {
   const Profile* profile = PROFILEMAN->GetProfile(pn);
   const StageStats& ss_current = STATSMAN->cur_stage_stats_;
   const PlayerStageStats& pss_current = ss_current.player_[pn];
@@ -2629,7 +2628,7 @@ float GameState::GetGoalPercentComplete(PlayerNumber pn) const {
 }
 
 bool GameState::PlayerIsUsingModifier(
-    PlayerNumber pn, const std::string& modifier) const {
+    PlayerNumber pn, const std::string& modifier) {
   PlayerOptions po = player_state_[pn]->player_options_.GetCurrent();
   SongOptions so = song_options_.GetCurrent();
   po.FromString(modifier);
@@ -2639,7 +2638,7 @@ bool GameState::PlayerIsUsingModifier(
          so == song_options_.GetCurrent();
 }
 
-Profile* GameState::GetEditLocalProfile() const {
+Profile* GameState::GetEditLocalProfile() {
   if (edit_local_profile_id_.Get().empty()) {
     return nullptr;
   }
