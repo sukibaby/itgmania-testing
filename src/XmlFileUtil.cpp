@@ -4,13 +4,13 @@
 
 #include <algorithm>
 #include <cctype>
-// #include <cstddef>
+#include <cstddef>
 #include <cstdint>
-// #include <cstdio>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-// #include <map>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -488,6 +488,30 @@ class TrailerChecker {
   std::string tail_;
 };
 
+// expat 2.10 deprecated the int/long position getters in favor of 64-bit ones.
+// Use whichever the bundled expat provides.
+#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 10)
+inline uint64_t ExpatByteCount(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentByteCount64(p));
+}
+inline uint64_t ExpatLine(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentLineNumber64(p));
+}
+inline uint64_t ExpatColumn(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentColumnNumber64(p));
+}
+#else
+inline uint64_t ExpatByteCount(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentByteCount(p));
+}
+inline uint64_t ExpatLine(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentLineNumber(p));
+}
+inline uint64_t ExpatColumn(XML_Parser p) {
+  return static_cast<uint64_t>(XML_GetCurrentColumnNumber(p));
+}
+#endif
+
 /* Receives expat's SAX events and builds XNodes. Iterative (an explicit frame
  * stack), so document depth never touches the C++ stack.
  *
@@ -639,7 +663,7 @@ class XmlBuilder {
          * is no end tag in the input); for <a></a> it is the length of
          * "</a>". */
         if (fr.node->GetAttr(XNode::kTextAttribute) == nullptr &&
-            XML_GetCurrentByteCount64(parser_) != 0) {
+            ExpatByteCount(parser_) != 0) {
           fr.node->AppendAttr(XNode::kTextAttribute);
         }
       }
@@ -700,8 +724,8 @@ typedef std::function<int(void*, size_t, std::string&)> ReadFn;
 std::string DescribeExpatError(XML_Parser p) {
   return ssprintf(
       "%s at line %lu, column %lu", XML_ErrorString(XML_GetErrorCode(p)),
-      static_cast<unsigned long>(XML_GetCurrentLineNumber64(p)),
-      static_cast<unsigned long>(XML_GetCurrentColumnNumber64(p)));
+      static_cast<unsigned long>(ExpatLine(p)),
+      static_cast<unsigned long>(ExpatColumn(p)));
 }
 
 /* The single parse loop. Reads chunks straight into expat's own buffer (no
