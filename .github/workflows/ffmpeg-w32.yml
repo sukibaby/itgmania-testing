@@ -12,6 +12,8 @@ on:
   push:
     branches:
       - beta
+      - newbeta
+      - release
     paths:
       - extern/ffmpeg
       - extern/ffmpeg/**
