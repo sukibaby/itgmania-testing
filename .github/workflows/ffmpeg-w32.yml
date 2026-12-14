@@ -1,7 +1,9 @@
 # .github/workflows/ffmpeg-w32.yml
 # These libraries can't be built with MSVC, so we use mingw-w64 to cross-compile for Windows.
-# This workflow watches the beta branch for changes to extern/ffmpeg (submodule updates or source),
-# rebuilds the ffmpeg-w32 prebuilts for x86_64 and arm64, and commits the updated binaries/headers to beta.
+# This workflow watches for changes to extern/ffmpeg (submodule updates or source),
+# rebuilds the ffmpeg-w32 prebuilts for x86_64 and arm64, and commits the updated
+# binaries/headers back to the branch that triggered it. It can also be run by hand
+# (workflow_dispatch) on any branch to generate prebuilts.
 
 name: Build ffmpeg-w32 libraries
 
@@ -9,9 +11,12 @@ permissions:
   contents: write
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - beta
+      - newbeta
+      - release
     paths:
       - extern/ffmpeg
       - extern/ffmpeg/**
@@ -37,56 +42,29 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6.0.2
+      uses: actions/checkout@v7.0.1
       with:
-        ref: beta
+        ref: ${{ github.ref_name }}
         persist-credentials: true
         submodules: recursive
 
-    - name: Install MinGW-w64 (GCC) for x64
-      if: matrix.arch == 'x64'
+    - name: Setup build environment and dependencies
       run: |
         sudo apt-get update
         sudo apt-get install -y mingw-w64 mingw-w64-tools \
           gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+          gcc-mingw-w64-aarch64 g++-mingw-w64-aarch64 \
           nasm pkg-config make wget tar
 
-    # Ubuntu doesn't package an aarch64 MinGW toolchain, so arm64 uses llvm-mingw
-    # (clang/lld). It provides aarch64-w64-mingw32-{gcc,g++,ar,nm,windres,...} wrappers,
-    # so the cross-prefix used below keeps working.
-    - name: Install llvm-mingw for arm64
-      if: matrix.arch == 'arm64'
-      env:
-        GH_TOKEN: ${{ github.token }}
-        LLVM_MINGW_TAG: "20261117"
-      run: |
-        set -euo pipefail
-        sudo apt-get update
-        sudo apt-get install -y nasm pkg-config make wget tar xz-utils
-
-        gh release download "$LLVM_MINGW_TAG" --repo mstorsjo/llvm-mingw \
-          --pattern 'llvm-mingw-*-ucrt-ubuntu-*-x86_64.tar.xz' --dir "$RUNNER_TEMP"
-        tar -xf "$RUNNER_TEMP"/llvm-mingw-*-ucrt-ubuntu-*-x86_64.tar.xz -C "$HOME"
-        LLVM_MINGW_DIR="$(echo "$HOME"/llvm-mingw-*-ucrt-ubuntu-*-x86_64)"
-        echo "LLVM_MINGW_DIR=$LLVM_MINGW_DIR" >> "$GITHUB_ENV"
-        echo "$LLVM_MINGW_DIR/bin" >> "$GITHUB_PATH"
-
-    - name: Build zlib for MinGW
-      run: |
-        set -euo pipefail
-
-        # Where the cross toolchain looks for headers/libs for this target.
-        if [ "${{ matrix.arch }}" = "arm64" ]; then
-          SYSROOT="$LLVM_MINGW_DIR/${{ matrix.triple }}"
-        else
-          SYSROOT="/usr/${{ matrix.triple }}"
-        fi
-
+        # We need to custom build zlib for mingw. Each arch gets its own source tree
+        # so the object files from one target don't leak into the other.
         wget https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
         tar -xzf zlib-1.3.2.tar.gz
-        cd zlib-1.3.2
+        mv zlib-1.3.2 zlib-src
+        cp -a zlib-src zlib-build
+        cd zlib-build
         make -f win32/Makefile.gcc PREFIX=${{ matrix.triple }}- SHARED_MODE=1
-        sudo make -f win32/Makefile.gcc install DESTDIR="$SYSROOT/" INCLUDE_PATH=/include LIBRARY_PATH=/lib BINARY_PATH=/bin SHARED_MODE=1
+        sudo make -f win32/Makefile.gcc install DESTDIR=/usr/${{ matrix.triple }}/ INCLUDE_PATH=/include LIBRARY_PATH=/lib BINARY_PATH=/bin SHARED_MODE=1
         cd ..
 
     - name: Build FFmpeg for Windows using MinGW-w64
@@ -148,6 +126,14 @@ jobs:
         cp libavcodec/*.{dll,def,lib} libavformat/*.{dll,def,lib} libavutil/*.{dll,def,lib} libswscale/*.{dll,def,lib} ../../package/${{ matrix.arch }}/ 2>/dev/null || true
         cd ../..
 
+        # The MSVC build links against the .lib import libraries, so fail early
+        # if none were produced for this arch.
+        if ! ls package/${{ matrix.arch }}/*.lib > /dev/null 2>&1; then
+          echo "ERROR: no .lib import libraries were produced for ${{ matrix.arch }}" >&2
+          ls -R package/${{ matrix.arch }} >&2 || true
+          exit 1
+        fi
+
         mkdir -p package/include/{libavcodec,libavformat,libavutil,libswscale}
 
         cp ffmpeg-src/libavcodec/{ac3_parser,adts_parser,avcodec,avdct,avfft,bsf,codec_desc,codec,codec_id,codec_par,d3d11va,defs,dirac,dv_profile,dxva2,jni,mediacodec,packet,qsv,vdpau,version,version_major,videotoolbox,vorbis_parser,xvmc}.h package/include/libavcodec/ 2>/dev/null || true
@@ -172,19 +158,21 @@ jobs:
   commit:
     name: Commit ffmpeg-w32 prebuilts
     needs: build
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
+    env:
+      BRANCH: ${{ github.ref_name }}
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v6.0.2
+      uses: actions/checkout@v7.0.1
       with:
-        ref: beta
+        ref: ${{ github.ref_name }}
         persist-credentials: true
         submodules: recursive
 
     - name: Download x64 and arm64 artifacts
-      uses: actions/download-artifact@v8.0.1
+      uses: actions/download-artifact@v7
       with:
         pattern: ffmpeg-w32-*
         path: artifacts
@@ -215,7 +203,7 @@ jobs:
         FFMPEG_SHA="$(git -C extern/ffmpeg rev-parse --short=12 HEAD)"
         echo "FFMPEG_SHA=$FFMPEG_SHA" >> "$GITHUB_ENV"
 
-    - name: Check for changes and commit to beta branch
+    - name: Check for changes and commit
       run: |
         set -euo pipefail
 
@@ -233,6 +221,6 @@ jobs:
           -m "FFmpeg SHA: ${FFMPEG_SHA}" \
           -m "Generated by .github/workflows/ffmpeg-w32.yml"
 
-        git fetch origin beta
-        git rebase origin/beta
-        git push origin HEAD:beta
+        git fetch origin "$BRANCH"
+        git rebase "origin/$BRANCH"
+        git push origin "HEAD:$BRANCH"
