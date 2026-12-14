@@ -48,23 +48,47 @@ jobs:
         persist-credentials: true
         submodules: recursive
 
-    - name: Setup build environment and dependencies
+    - name: Install base dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y mingw-w64 mingw-w64-tools \
-          gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
-          gcc-mingw-w64-aarch64 g++-mingw-w64-aarch64 \
-          nasm pkg-config make wget tar
+        sudo apt-get install -y nasm pkg-config make wget tar xz-utils
 
-        # We need to custom build zlib for mingw. Each arch gets its own source tree
-        # so the object files from one target don't leak into the other.
+    - name: Install GCC mingw-w64 toolchain (x64)
+      if: matrix.arch == 'x64'
+      run: |
+        sudo apt-get install -y mingw-w64 mingw-w64-tools gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+        echo "MINGW_SYSROOT=/usr/x86_64-w64-mingw32" >> "$GITHUB_ENV"
+        echo "SUDO=sudo" >> "$GITHUB_ENV"
+
+    - name: Install llvm-mingw toolchain (arm64)
+      if: matrix.arch == 'arm64'
+      env:
+        # Ubuntu does not package an aarch64 mingw-w64 cross compiler, so we use
+        # llvm-mingw. The ucrt flavor is required for Windows on ARM.
+        # Bump this to a newer release tag from https://github.com/mstorsjo/llvm-mingw/releases
+        # (asset names may change, e.g. the ubuntu version in the file name).
+        LLVM_MINGW_VERSION: "20240619"
+      run: |
+        set -euo pipefail
+        NAME="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-ubuntu-20.04-x86_64"
+        curl -fsSL -o "$RUNNER_TEMP/llvm-mingw.tar.xz" \
+          "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${NAME}.tar.xz"
+        tar -xf "$RUNNER_TEMP/llvm-mingw.tar.xz" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/$NAME/bin" >> "$GITHUB_PATH"
+        echo "MINGW_SYSROOT=$RUNNER_TEMP/$NAME/aarch64-w64-mingw32" >> "$GITHUB_ENV"
+        echo "SUDO=" >> "$GITHUB_ENV"
+
+    - name: Build zlib for mingw
+      run: |
+        set -euo pipefail
+        # Each arch gets its own source tree so object files from one target
+        # don't leak into the other.
         wget https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz
         tar -xzf zlib-1.3.2.tar.gz
-        mv zlib-1.3.2 zlib-src
-        cp -a zlib-src zlib-build
+        mv zlib-1.3.2 zlib-build
         cd zlib-build
         make -f win32/Makefile.gcc PREFIX=${{ matrix.triple }}- SHARED_MODE=1
-        sudo make -f win32/Makefile.gcc install DESTDIR=/usr/${{ matrix.triple }}/ INCLUDE_PATH=/include LIBRARY_PATH=/lib BINARY_PATH=/bin SHARED_MODE=1
+        ${SUDO:-} make -f win32/Makefile.gcc install DESTDIR="${MINGW_SYSROOT}/" INCLUDE_PATH=/include LIBRARY_PATH=/lib BINARY_PATH=/bin SHARED_MODE=1
         cd ..
 
     - name: Build FFmpeg for Windows using MinGW-w64
