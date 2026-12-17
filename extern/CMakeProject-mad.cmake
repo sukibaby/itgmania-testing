@@ -65,9 +65,9 @@ if(MSVC)
   endif()
   # TODO: Provide a proper define for inline.
   target_compile_definitions("mad" PRIVATE inline=__inline)
-elseif(APPLE OR UNIX)
+else()
   target_compile_definitions("mad" PRIVATE FPM_64BIT=1)
-endif(MSVC)
+endif()
 
 target_include_directories("mad" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/libmad")
 target_include_directories("mad" PUBLIC "libmad")
