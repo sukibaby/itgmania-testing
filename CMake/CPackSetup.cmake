@@ -17,7 +17,7 @@ if(WIN32)
   set(CPACK_GENERATOR NSIS)
 
   string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _system_processor)
-  if(_system_processor STREQUAL "x86_64")
+  if(_system_processor MATCHES "^(x86_64|amd64)$")
     set(CPACK_SYSTEM_NAME "Windows-x86_64")
   elseif(_system_processor MATCHES "^(aarch64|arm64)$")
     set(CPACK_SYSTEM_NAME "Windows-arm64")
