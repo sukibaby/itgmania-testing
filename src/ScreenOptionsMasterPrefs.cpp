@@ -329,6 +329,30 @@ static unsigned int greatest_common_divisor(unsigned int a, unsigned int b) {
   return a;
 }
 
+using display_ratio_t = std::pair<unsigned int, unsigned int>;
+
+static display_ratio_t get_display_aspect_ratio(
+    unsigned int width, unsigned int height) {
+  const unsigned int divisor = greatest_common_divisor(width, height);
+  const display_ratio_t exact_ratio(width / divisor, height / divisor);
+  const float ratio =
+      static_cast<float>(exact_ratio.first) / exact_ratio.second;
+  static const std::vector<display_ratio_t> common_ratios = {
+      {3, 4}, {9, 16}, {1, 1}, {5, 4}, {4, 3}, {3, 2},
+      {8, 5}, {16, 9}, {8, 3}, {32, 9}};
+  constexpr float kCommonRatioRelativeTolerance = 0.01f;
+
+  for (const display_ratio_t& common_ratio : common_ratios) {
+    const float common_value =
+        static_cast<float>(common_ratio.first) / common_ratio.second;
+    if (std::abs(ratio - common_value) / common_value <=
+        kCommonRatioRelativeTolerance) {
+      return common_ratio;
+    }
+  }
+  return exact_ratio;
+}
+
 static std::vector<float> display_aspect_ratios;
 
 static void DisplayAspectRatioChoices(std::vector<std::string>& out) {
@@ -344,10 +368,8 @@ static void DisplayAspectRatioChoices(std::vector<std::string>& out) {
     if (mode.width_ == 0 || mode.height_ == 0) {
       continue;
     }
-    const unsigned int divisor =
-        greatest_common_divisor(mode.width_, mode.height_);
-    const std::pair<unsigned int, unsigned int> ratio(
-        mode.width_ / divisor, mode.height_ / divisor);
+    const display_ratio_t ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
     if (std::find(ratios.begin(), ratios.end(), ratio) == ratios.end()) {
       ratios.push_back(ratio);
     }
@@ -665,17 +687,20 @@ static void DisplayResolutionChoices(std::vector<std::string>& out) {
   }
 
   const float requested_ratio = PREFSMAN->display_aspect_ratio_;
-  float closest_ratio = 0.0f;
+  display_ratio_t closest_ratio(0, 0);
   float closest_distance = 0.0f;
   bool found_mode = false;
   for (const DisplayMode& mode : display->supportedModes()) {
     if (mode.width_ == 0 || mode.height_ == 0) {
       continue;
     }
-    const float ratio = static_cast<float>(mode.width_) / mode.height_;
+    const display_ratio_t mode_ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
+    const float ratio =
+        static_cast<float>(mode_ratio.first) / mode_ratio.second;
     const float distance = std::abs(ratio - requested_ratio);
     if (!found_mode || distance < closest_distance) {
-      closest_ratio = ratio;
+      closest_ratio = mode_ratio;
       closest_distance = distance;
       found_mode = true;
     }
@@ -687,13 +712,13 @@ static void DisplayResolutionChoices(std::vector<std::string>& out) {
     return;
   }
 
-  constexpr float kAspectRatioMatchEpsilon = 0.000001f;
   for (const DisplayMode& mode : display->supportedModes()) {
     if (mode.width_ == 0 || mode.height_ == 0) {
       continue;
     }
-    const float ratio = static_cast<float>(mode.width_) / mode.height_;
-    if (std::abs(ratio - closest_ratio) >= kAspectRatioMatchEpsilon) {
+    const display_ratio_t mode_ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
+    if (mode_ratio != closest_ratio) {
       continue;
     }
 

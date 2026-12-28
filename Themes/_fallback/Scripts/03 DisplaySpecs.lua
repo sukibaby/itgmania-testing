@@ -93,6 +93,25 @@ function ConfDisplayMode()
 end
 
 local RATIO_EPSILON = 0.000001
+local COMMON_RATIO_RELATIVE_TOLERANCE = 0.01
+local COMMON_ASPECT_RATIOS = {
+	{n=3, d=4}, {n=9, d=16}, {n=1, d=1}, {n=5, d=4}, {n=4, d=3},
+	{n=3, d=2}, {n=8, d=5}, {n=16, d=9}, {n=8, d=3}, {n=32, d=9},
+}
+
+local function GetDisplayAspectRatio(w, h)
+	local gcd = math.gcd(w, h)
+	local n = w / gcd
+	local d = h / gcd
+	local ratio = n / d
+	for _, common in ipairs(COMMON_ASPECT_RATIOS) do
+		local commonRatio = common.n / common.d
+		if math.abs(ratio - commonRatio) / commonRatio <= COMMON_RATIO_RELATIVE_TOLERANCE then
+			return commonRatio, common.n, common.d
+		end
+	end
+	return ratio, n, d
+end
 
 -- build a map from DisplayId to supported aspect ratios
 local function GetDisplayAspectRatios(specs)
@@ -102,12 +121,11 @@ local function GetDisplayAspectRatios(specs)
 		for j, mode in ipairs(d:GetSupportedModes()) do
 			local w = mode:GetWidth()
 			local h = mode:GetHeight()
-			local gcd = math.gcd(w, h)
-			local n = w / gcd
-			local denominator = h / gcd
-			local ratio = n / denominator
-			if not dRatios[ratio] then
-				dRatios[ratio] = {n=n, d=denominator}
+			if w > 0 and h > 0 then
+				local ratio, n, denominator = GetDisplayAspectRatio(w, h)
+				if not dRatios[ratio] then
+					dRatios[ratio] = {n=n, d=denominator}
+				end
 			end
 		end
 		ratios[d:GetId()] = dRatios
@@ -235,12 +253,14 @@ local function GetDisplayResolutionsForRatio(d, r)
 	for _, m in ipairs(d:GetSupportedModes()) do
 		local w = m:GetWidth()
 		local h = m:GetHeight()
-		local trueRatio = w/h
-		if math.abs(trueRatio - r) < RATIO_EPSILON then
-			-- This depends on the fact that GetSupportedModes returns
-			-- a *sorted* list
-			if #sizes == 0 or sizes[#sizes].w ~= w or sizes[#sizes].h ~= h then
-				sizes[#sizes + 1] = {w=m:GetWidth(), h=m:GetHeight()}
+		if w > 0 and h > 0 then
+			local trueRatio = GetDisplayAspectRatio(w, h)
+			if math.abs(trueRatio - r) < RATIO_EPSILON then
+				-- This depends on the fact that GetSupportedModes returns
+				-- a *sorted* list
+				if #sizes == 0 or sizes[#sizes].w ~= w or sizes[#sizes].h ~= h then
+					sizes[#sizes + 1] = {w=w, h=h}
+				end
 			end
 		end
 	end
