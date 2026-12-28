@@ -340,7 +340,7 @@ static display_ratio_t get_display_aspect_ratio(
   static const std::vector<display_ratio_t> common_ratios = {
       {3, 4}, {9, 16}, {1, 1}, {5, 4}, {4, 3}, {3, 2},
       {8, 5}, {16, 9}, {8, 3}, {32, 9}};
-  constexpr float kCommonRatioRelativeTolerance = 0.01f;
+  constexpr float kCommonRatioRelativeTolerance = 0.01f; // must match COMMON_RATIO_RELATIVE_TOLERANCE in Themes\_fallback\Scripts\03 DisplaySpecs.lua
 
   for (const display_ratio_t& common_ratio : common_ratios) {
     const float common_value =
