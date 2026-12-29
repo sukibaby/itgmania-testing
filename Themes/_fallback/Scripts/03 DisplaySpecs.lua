@@ -92,64 +92,39 @@ function ConfDisplayMode()
 	return t
 end
 
--- TODO: here, I'm replicating the AspectRatios table from "02 Utilities.lua",
--- but in a friendly format
--- name can optionally be provided as a user-facing string for ConfAspectRatio
-local winFracs = {
-	{n=3,  d=4},
-	{n=1,  d=1},
-	{n=5,  d=4},
-	{n=4,  d=3},
-	{n=16, d=10},
-	{n=16, d=9},
-	{n=8,  d=3},
-	{n=64, d=27, name="21:9"},
-	{n=9,  d=16},
+local RATIO_EPSILON = 0.000001
+local COMMON_RATIO_RELATIVE_TOLERANCE = 0.01
+local COMMON_ASPECT_RATIOS = {
+	{n=3, d=4}, {n=9, d=16}, {n=1, d=1}, {n=5, d=4}, {n=4, d=3},
+	{n=3, d=2}, {n=8, d=5}, {n=16, d=9}, {n=8, d=3}, {n=32, d=9},
 }
--- Maximum distance between aspect ratios to be considered equivalent
--- (approximately half the distance between 16:9 and 16:10)
-local RATIO_EPSILON = .044
 
-
-local function GetWindowAspectRatios()
-	local ratios = {}
-	for i, f in ipairs(winFracs) do
-		ratios[math.round(f.n/f.d, 3)] = f
+local function GetDisplayAspectRatio(w, h)
+	local gcd = math.gcd(w, h)
+	local n = w / gcd
+	local d = h / gcd
+	local ratio = n / d
+	for _, common in ipairs(COMMON_ASPECT_RATIOS) do
+		local commonRatio = common.n / common.d
+		if math.abs(ratio - commonRatio) / commonRatio <= COMMON_RATIO_RELATIVE_TOLERANCE then
+			return commonRatio, common.n, common.d
+		end
 	end
-
-	return ratios
+	return ratio, n, d
 end
 
 -- build a map from DisplayId to supported aspect ratios
 local function GetDisplayAspectRatios(specs)
 	local ratios = {}
-	local recognized = GetWindowAspectRatios()
 	for _, d in ipairs(specs) do
 		local dRatios = {}
 		for j, mode in ipairs(d:GetSupportedModes()) do
-			local trueRatio = mode:GetWidth()/mode:GetHeight()
-			local truncRatio = math.round(trueRatio, 3)
-			if not dRatios[truncRatio] then
-				local f = {}
-				-- Check if this is a known aspect ratio, or practically the
-				-- same (e.g. 1366x768 is typically considered 16:9)
-				for knownRatio, fraction in pairs(recognized) do
-					if math.abs(trueRatio - (fraction.n/fraction.d)) < RATIO_EPSILON then
-						truncRatio = knownRatio
-						f = fraction
-						break
-					end
-				end
-
-				-- If we didn't find a recognized ratio, then register a new ratio
-				-- as the reduced fraction of width / height
-				if not f.n then
-					local w = mode:GetWidth()
-					local h = mode:GetHeight()
-					local gcd = math.gcd(w, h)
-					dRatios[trueRatio] = {n=w/gcd, d=h/gcd}
-				else
-					dRatios[truncRatio] = f
+			local w = mode:GetWidth()
+			local h = mode:GetHeight()
+			if w > 0 and h > 0 then
+				local ratio, n, denominator = GetDisplayAspectRatio(w, h)
+				if not dRatios[ratio] then
+					dRatios[ratio] = {n=n, d=denominator}
 				end
 			end
 		end
@@ -177,7 +152,6 @@ function ConfAspectRatio()
 	CurAspectRatio = origAspectRatio
 
 	local dRatios = GetDisplayAspectRatios(specs)
-	local wRatios = GetWindowAspectRatios()
 	local t = {
 		Name= "DisplayAspectRatio",
 		GoToFirstOnStart= false,
@@ -238,21 +212,25 @@ function ConfAspectRatio()
 		end,
 
 		GenChoices= function(self)
-			-- Determine the available aspect ratios for the current display mode
-			local isWindowed = PREFSMAN:GetPreference("Windowed")
 			local curDisplayId = PREFSMAN:GetPreference("DisplayId")
-			local ratios = isWindowed and wRatios or (dRatios[curDisplayId] or dRatios[specs[1]:GetId()])
+			local curDisplay = specs:ById(curDisplayId)
+			local ratios = dRatios[curDisplay:GetId()] or dRatios[specs[1]:GetId()]
 			local choices = {}
 			local vals = {}
 			foreach_ordered(ratios, function(v, f)
-						vals[#vals + 1] = f.n/f.d
-						choices[#choices + 1] = (type(f.name)=="string" and f.name) or ("%d:%d"):format(f.n, f.d)
+						vals[#vals + 1] = v
+						if f.n == 8 and f.d == 5 then
+							choices[#choices + 1] = "16:10"
+						else
+							choices[#choices + 1] = ("%d:%d"):format(f.n, f.d)
+						end
 			end)
 			self.Choices = choices
 			self.ChoiceVals = vals
 
 			-- Get the closest aspect ratio to the currently-configured one
 			-- that this display mode supports
+			assert(#vals > 0, "No supported display aspect ratios are available.")
 			local closestRatio = vals[1]
 			local closestDist = math.abs(vals[1] - CurAspectRatio)
 			for _, v in ipairs(vals) do
@@ -269,83 +247,20 @@ function ConfAspectRatio()
 	return t
 end
 
-local function GenerateFeasibleWindowSizesForRatio(specs, r)
-	-- Get the largest feasible window size *for a single monitor*,
-	-- then generate a sequence of smaller window sizes, until
-	-- one of height/width < 300 (arbitrary)
-	-- TODO: Get fancy and consider larger rectangles that span
-	-- multiple monitors
-	local maxWinWidth = 0
-	for _, d in ipairs(specs) do
-		local modes = d:GetSupportedModes()
-		local dLargestMode = modes[#modes]
-		local w = dLargestMode:GetWidth()
-		local h = dLargestMode:GetHeight()
-		local dMaxWinWidth = w/r <= h and w or r*h
-		maxWinWidth = dMaxWinWidth > maxWinWidth and dMaxWinWidth or maxWinWidth
-	end
-
-	-- Generate successively smaller rectangles
-	local sizes = {}
-
-	local w = maxWinWidth
-	local h = maxWinWidth/r
-	while w > 300 and h > 300 do
-		sizes[#sizes + 1] = {w=math.round(w), h=math.round(h)}
-		w = 0.75*w
-		h = w/r
-	end
-
-	-- Reverse the list (sort in increasing size)
-	local rsizes = {}
-	for i = #sizes, 1, -1 do
-		rsizes[i] = sizes[#sizes - i + 1]
-	end
-
-	return rsizes
-end
-
-local function GetFeasibleWindowSizesForRatio(specs, r)
-	-- First, try to see if we have a sufficiently large set of
-	-- resolutions to pick from in the list(s) of supported modes for the display(s)
-	-- (since those resolutions tend to be "natural" looking), otherwise just generate
-	-- some window sizes (which might look weird).
-	local widths = {}
-	for _, d in ipairs(specs) do
-		for _, m in ipairs(d:GetSupportedModes()) do
-			local w = m:GetWidth()
-			local h = m:GetHeight()
-			if math.abs((w/h) - r) < RATIO_EPSILON then
-				widths[w] = h
-			end
-		end
-	end
-
-	if table.itemcount(widths) < 4 then
-		return GenerateFeasibleWindowSizesForRatio(specs, r)
-	else
-		local resolutions = {}
-		for w, h in pairs(widths) do
-			resolutions[#resolutions + 1] = {w=w, h=h}
-		end
-		table.sort(resolutions, function (a, b) return a.w < b.w end)
-		return resolutions
-	end
-
-end
-
 
 local function GetDisplayResolutionsForRatio(d, r)
 	local sizes = {}
 	for _, m in ipairs(d:GetSupportedModes()) do
 		local w = m:GetWidth()
 		local h = m:GetHeight()
-		local trueRatio = w/h
-		if math.abs(trueRatio - r) < RATIO_EPSILON then
-			-- This depends on the fact that GetSupportedModes returns
-			-- a *sorted* list
-			if #sizes == 0 or sizes[#sizes].w ~= w or sizes[#sizes].h ~= h then
-				sizes[#sizes + 1] = {w=m:GetWidth(), h=m:GetHeight()}
+		if w > 0 and h > 0 then
+			local trueRatio = GetDisplayAspectRatio(w, h)
+			if math.abs(trueRatio - r) < RATIO_EPSILON then
+				-- This depends on the fact that GetSupportedModes returns
+				-- a *sorted* list
+				if #sizes == 0 or sizes[#sizes].w ~= w or sizes[#sizes].h ~= h then
+					sizes[#sizes + 1] = {w=w, h=h}
+				end
 			end
 		end
 	end
@@ -428,11 +343,9 @@ function ConfDisplayResolution()
 		end,
 
 		GenChoices= function(self)
-			local isWindowed = PREFSMAN:GetPreference("Windowed")
 			local curDisplay = specs:ById(PREFSMAN:GetPreference("DisplayId"))
 			local curRatio = CurAspectRatio ~= 0 and CurAspectRatio or PREFSMAN:GetPreference("DisplayAspectRatio")
-			local resolutions = isWindowed and GetFeasibleWindowSizesForRatio(specs, curRatio)
-				or GetDisplayResolutionsForRatio(curDisplay, curRatio)
+			local resolutions = GetDisplayResolutionsForRatio(curDisplay, curRatio)
 
 			local choices = {}
 			local vals = {}
@@ -456,6 +369,7 @@ function ConfDisplayResolution()
 					closest = v
 				end
 			end
+			assert(closest ~= nil, "No supported resolutions match the selected display aspect ratio.")
 			PREFSMAN:SetPreference("DisplayWidth", closest.w)
 			PREFSMAN:SetPreference("DisplayHeight", closest.h)
 		end

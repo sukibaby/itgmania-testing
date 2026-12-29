@@ -1,5 +1,8 @@
 #include "ScreenOptionsMasterPrefs.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -286,16 +289,110 @@ static void cache_display_specs() {
   }
 }
 
-static void DisplayResolutionChoices(std::vector<std::string>& out) {
+static const DisplaySpec* get_selected_display_spec() {
   cache_display_specs();
-  for (const DisplaySpec& iter : display_specs) {
-    if (iter.currentMode() != nullptr) {
-      std::string s = ssprintf(
-          "%dx%d", iter.currentMode()->width_, iter.currentMode()->height_);
-      out.push_back(s);
+
+  const std::string& display_id = PREFSMAN->display_id_.Get();
+  if (!display_id.empty()) {
+    for (const DisplaySpec& spec : display_specs) {
+      if (spec.id() == display_id) {
+        return &spec;
+      }
+    }
+    LOG->Warn("DisplayId '%s' is unavailable.", display_id.c_str());
+  } else {
+    for (const DisplaySpec& spec : display_specs) {
+      if (spec.isVirtual()) {
+        return &spec;
+      }
+    }
+  }
+
+  for (const DisplaySpec& spec : display_specs) {
+    if (spec.currentMode() != nullptr) {
+      return &spec;
+    }
+  }
+
+  if (!display_specs.empty()) {
+    return &*display_specs.begin();
+  }
+  return nullptr;
+}
+
+static unsigned int greatest_common_divisor(unsigned int a, unsigned int b) {
+  while (b != 0) {
+    const unsigned int remainder = a % b;
+    a = b;
+    b = remainder;
+  }
+  return a;
+}
+
+using display_ratio_t = std::pair<unsigned int, unsigned int>;
+
+static display_ratio_t get_display_aspect_ratio(
+    unsigned int width, unsigned int height) {
+  const unsigned int divisor = greatest_common_divisor(width, height);
+  const display_ratio_t exact_ratio(width / divisor, height / divisor);
+  const float ratio =
+      static_cast<float>(exact_ratio.first) / exact_ratio.second;
+  static const std::vector<display_ratio_t> common_ratios = {
+      {3, 4}, {9, 16}, {1, 1}, {5, 4}, {4, 3}, {3, 2},
+      {8, 5}, // theme reports this to the user as 16:10, but internally, it's 8:5 since we use LCD 
+      {16, 9}, {8, 3}, {32, 9}};
+  constexpr float kCommonRatioRelativeTolerance = 0.01f; // must match COMMON_RATIO_RELATIVE_TOLERANCE in Themes\_fallback\Scripts\03 DisplaySpecs.lua
+
+  for (const display_ratio_t& common_ratio : common_ratios) {
+    const float common_value =
+        static_cast<float>(common_ratio.first) / common_ratio.second;
+    if (std::abs(ratio - common_value) / common_value <=
+        kCommonRatioRelativeTolerance) {
+      return common_ratio;
+    }
+  }
+  return exact_ratio;
+}
+
+static std::vector<float> display_aspect_ratios;
+
+static void DisplayAspectRatioChoices(std::vector<std::string>& out) {
+  display_aspect_ratios.clear();
+  const DisplaySpec* display = get_selected_display_spec();
+  if (display == nullptr) {
+    LOG->Warn("No display modes are available for aspect-ratio choices.");
+    return;
+  }
+
+  std::vector<std::pair<unsigned int, unsigned int>> ratios;
+  for (const DisplayMode& mode : display->supportedModes()) {
+    if (mode.width_ == 0 || mode.height_ == 0) {
+      continue;
+    }
+    const display_ratio_t ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
+    if (std::find(ratios.begin(), ratios.end(), ratio) == ratios.end()) {
+      ratios.push_back(ratio);
+    }
+  }
+
+  std::sort(ratios.begin(), ratios.end(), [](const auto& lhs, const auto& rhs) {
+    return static_cast<std::uint64_t>(lhs.first) * rhs.second <
+           static_cast<std::uint64_t>(rhs.first) * lhs.second;
+  });
+
+  for (const auto& ratio : ratios) {
+    display_aspect_ratios.push_back(
+        static_cast<float>(ratio.first) / ratio.second);
+    if (ratio.first == 8 && ratio.second == 5) {
+      out.push_back("16:10");
+    } else {
+      out.push_back(ssprintf("%u:%u", ratio.first, ratio.second));
     }
   }
 }
+
+static void DisplayResolutionChoices(std::vector<std::string>& out);
 
 static void RequestedTheme(
     int& sel, bool to_sel, const ConfOption* conf_option) {
@@ -579,6 +676,63 @@ struct res_t {
   operator float() const { return w_ * 5000.0f + h_; }
 };
 
+static std::vector<res_t> display_resolution_choices;
+
+static void DisplayResolutionChoices(std::vector<std::string>& out) {
+  display_resolution_choices.clear();
+
+  const DisplaySpec* display = get_selected_display_spec();
+  if (display == nullptr) {
+    LOG->Warn("No display modes are available for resolution choices.");
+    return;
+  }
+
+  const float requested_ratio = PREFSMAN->display_aspect_ratio_;
+  display_ratio_t closest_ratio(0, 0);
+  float closest_distance = 0.0f;
+  bool found_mode = false;
+  for (const DisplayMode& mode : display->supportedModes()) {
+    if (mode.width_ == 0 || mode.height_ == 0) {
+      continue;
+    }
+    const display_ratio_t mode_ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
+    const float ratio =
+        static_cast<float>(mode_ratio.first) / mode_ratio.second;
+    const float distance = std::abs(ratio - requested_ratio);
+    if (!found_mode || distance < closest_distance) {
+      closest_ratio = mode_ratio;
+      closest_distance = distance;
+      found_mode = true;
+    }
+  }
+
+  if (!found_mode) {
+    LOG->Warn(
+        "Display '%s' reports no usable resolutions.", display->name().c_str());
+    return;
+  }
+
+  for (const DisplayMode& mode : display->supportedModes()) {
+    if (mode.width_ == 0 || mode.height_ == 0) {
+      continue;
+    }
+    const display_ratio_t mode_ratio =
+        get_display_aspect_ratio(mode.width_, mode.height_);
+    if (mode_ratio != closest_ratio) {
+      continue;
+    }
+
+    const res_t resolution(mode.width_, mode.height_);
+    if (display_resolution_choices.empty() ||
+        display_resolution_choices.back().w_ != resolution.w_ ||
+        display_resolution_choices.back().h_ != resolution.h_) {
+      display_resolution_choices.push_back(resolution);
+      out.push_back(ssprintf("%dx%d", resolution.w_, resolution.h_));
+    }
+  }
+}
+
 inline bool operator<(const res_t& lhs, const res_t& rhs) {
   if (lhs.w_ != rhs.w_) {
     return lhs.w_ < rhs.w_;
@@ -602,19 +756,20 @@ inline res_t operator-(res_t lhs, const res_t& rhs) {
 
 static void DisplayResolutionM(
     int& sel, bool to_sel, const ConfOption* conf_option) {
-  static std::vector<res_t> res_choices;
-
-  if (res_choices.empty()) {
-    for (const DisplaySpec& iter : display_specs) {
-      if (iter.currentMode() != nullptr) {
-        res_choices.push_back(
-            res_t(iter.currentMode()->width_, iter.currentMode()->height_));
-      }
-    }
+  if (display_resolution_choices.empty()) {
+    std::vector<std::string> choices;
+    DisplayResolutionChoices(choices);
+  }
+  if (display_resolution_choices.empty()) {
+    LOG->Warn("No supported resolutions match the selected aspect ratio.");
+    sel = 0;
+    return;
   }
 
   res_t sel_res(PREFSMAN->display_width_, PREFSMAN->display_height_);
-  MoveMap(sel, sel_res, to_sel, &res_choices[0], res_choices.size());
+  MoveMap(
+      sel, sel_res, to_sel, &display_resolution_choices[0],
+      display_resolution_choices.size());
   if (!to_sel) {
     PREFSMAN->display_width_.Set(sel_res.w_);
     PREFSMAN->display_height_.Set(sel_res.h_);
@@ -653,9 +808,18 @@ static void RefreshRate(int& sel, bool to_sel, const ConfOption* conf_option) {
 
 static void DisplayAspectRatio(
     int& sel, bool to_sel, const ConfOption* conf_option) {
-  const float mapping[] = {3 / 4.f,    1,        4 / 3.0f, 5 / 4.0f,
-                           16 / 10.0f, 16 / 9.f, 8 / 3.f};
-  MoveMap(sel, conf_option, to_sel, mapping, ARRAYLEN(mapping));
+  if (display_aspect_ratios.empty()) {
+    std::vector<std::string> choices;
+    DisplayAspectRatioChoices(choices);
+  }
+  if (display_aspect_ratios.empty()) {
+    LOG->Warn("No supported display aspect ratios are available.");
+    sel = 0;
+    return;
+  }
+  MoveMap(
+      sel, conf_option, to_sel, &display_aspect_ratios[0],
+      display_aspect_ratios.size());
 }
 
 /* Simpler DisplayAspectRatio setting, which only offers "on" and "off".
@@ -990,10 +1154,11 @@ static void InitializeConfOptions() {
   g_ConfOptions.back().effects_ = OPT_APPLY_GRAPHICS;
   ADD(ConfOption(
       "DisplayResolution", DisplayResolutionM, DisplayResolutionChoices));
+  g_ConfOptions.back().pref_name_ = "DisplayResolution";
   g_ConfOptions.back().effects_ = OPT_APPLY_GRAPHICS | OPT_APPLY_ASPECT_RATIO;
   ADD(ConfOption(
-      "DisplayAspectRatio", DisplayAspectRatio, "|3:4", "|1:1", "|4:3", "|5:4",
-      "|16:10", "|16:9", "|8:3"));
+      "DisplayAspectRatio", DisplayAspectRatio, DisplayAspectRatioChoices));
+  g_ConfOptions.back().pref_name_ = "DisplayAspectRatio";
   g_ConfOptions.back().effects_ =
       OPT_APPLY_GRAPHICS |
       OPT_APPLY_ASPECT_RATIO;  // need OPT_APPLY_GRAPHICS because if windowed
