@@ -4,12 +4,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdarg>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <string>
 
-#include "RageException.h"
 #include "RageFileBasic.h"
 #include "RageLog.h"
 #include "RageSoundReader.h"
@@ -103,6 +104,11 @@ static std::string ov_ssprintf(int err, const char* fmt, ...) {
 RageSoundReader_FileReader::OpenResult RageSoundReader_Vorbisfile::Open(
     RageFileBasic* file) {
   file_ = file;
+  if (file == nullptr) {
+    SetError("ov_open failed: no file provided");
+    return OPEN_FATAL_ERROR;
+  }
+
   vf_ = new OggVorbis_File;
   memset(vf_, 0, sizeof(*vf_));
 
@@ -113,7 +119,7 @@ RageSoundReader_FileReader::OpenResult RageSoundReader_Vorbisfile::Open(
   callbacks.tell_func = OggRageFile_tell_func;
 
   int ret = ov_open_callbacks(file, vf_, nullptr, 0, callbacks);
-  if (ret < 0) {
+  if (ret != 0) {
     SetError(ov_ssprintf(ret, "ov_open failed"));
     delete vf_;
     vf_ = nullptr;
@@ -125,27 +131,54 @@ RageSoundReader_FileReader::OpenResult RageSoundReader_Vorbisfile::Open(
     }
   }
 
-  eof_ = false;
-  read_offset_ = (int)ov_pcm_tell(vf_);
-
+  const ogg_int64_t pcm_position = ov_pcm_tell(vf_);
   vorbis_info* vi = ov_info(vf_, -1);
+  if (pcm_position < 0 || pcm_position > std::numeric_limits<int>::max()) {
+    SetError("ov_open failed: invalid initial PCM position");
+    ov_clear(vf_);
+    delete vf_;
+    vf_ = nullptr;
+    return OPEN_FATAL_ERROR;
+  }
+  if (vi == nullptr || vi->channels <= 0 ||
+      vi->channels > std::numeric_limits<int>::max() / int(sizeof(float)) ||
+      vi->rate <= 0) {
+    SetError("ov_open failed: invalid Vorbis stream information");
+    ov_clear(vf_);
+    delete vf_;
+    vf_ = nullptr;
+    return OPEN_FATAL_ERROR;
+  }
+
+  eof_ = false;
+  read_offset_ = static_cast<int>(pcm_position);
   channels_ = vi->channels;
 
   return OPEN_OK;
 }
 
 int RageSoundReader_Vorbisfile::GetLength() const {
-  int len = int(ov_time_total(vf_, -1) * 1000);
-  if (len == OV_EINVAL) {
-    RageException::Throw(
-        "RageSoundReader_Vorbisfile::GetLength: ov_time_total returned "
-        "OV_EINVAL.");
+  if (vf_ == nullptr) {
+    SetError("GetLength called before opening a Vorbis stream");
+    return -1;
   }
 
-  return len;
+  const double length = ov_time_total(vf_, -1);
+  if (!std::isfinite(length) || length < 0 ||
+      length > std::numeric_limits<int>::max() / 1000.0) {
+    SetError("ov_time_total returned an invalid stream length");
+    return -1;
+  }
+
+  return static_cast<int>(length * 1000);
 }
 
 int RageSoundReader_Vorbisfile::SetPosition(int frame) {
+  if (vf_ == nullptr || frame < 0) {
+    SetError("SetPosition called with an invalid stream or frame");
+    return -1;
+  }
+
   eof_ = false;
 
   const ogg_int64_t sample = ogg_int64_t(frame);
@@ -160,21 +193,49 @@ int RageSoundReader_Vorbisfile::SetPosition(int frame) {
     SetError(ov_ssprintf(ret, "ogg: SetPosition failed"));
     return -1;
   }
-  read_offset_ = (int)ov_pcm_tell(vf_);
+
+  const ogg_int64_t pcm_position = ov_pcm_tell(vf_);
+  if (pcm_position < 0 || pcm_position > std::numeric_limits<int>::max()) {
+    SetError("ogg: invalid PCM position after seek");
+    return -1;
+  }
+  read_offset_ = static_cast<int>(pcm_position);
 
   return 1;
 }
 
 int RageSoundReader_Vorbisfile::Read(float* buf, int frames) {
+  if (frames < 0 || (frames > 0 && buf == nullptr)) {
+    SetError("Read called with an invalid buffer or frame count");
+    return ERROR;
+  }
+  if (frames == 0) {
+    return 0;
+  }
+  if (vf_ == nullptr || channels_ == 0) {
+    SetError("Read called before opening a Vorbis stream");
+    return ERROR;
+  }
+  if (size_t(frames) >
+      std::numeric_limits<size_t>::max() / channels_ / sizeof(float)) {
+    SetError("Read frame count exceeds the supported buffer size");
+    return ERROR;
+  }
+
   int frames_read = 0;
+  int consecutive_holes = 0;
 
   while (frames && !eof_) {
-    const int bytes_per_frame = sizeof(float) * channels_;
-
     int i_frames_read = 0;
 
     {
-      int curofs = (int)ov_pcm_tell(vf_);
+      const ogg_int64_t pcm_position = ov_pcm_tell(vf_);
+      if (pcm_position < 0 ||
+          pcm_position > std::numeric_limits<int>::max()) {
+        SetError("ogg: invalid PCM position while reading");
+        return ERROR;
+      }
+      const int curofs = static_cast<int>(pcm_position);
       if (curofs < read_offset_) {
         /* The timestamps moved backwards.  Ignore it.  This file probably
          * won't sync correctly. */
@@ -190,10 +251,11 @@ int RageSoundReader_Vorbisfile::Read(float* buf, int frames) {
         /* In bytes: */
         int silent_frames = curofs - read_offset_;
         silent_frames = std::min(silent_frames, (int)frames);
-        int silence = silent_frames * bytes_per_frame;
+        const size_t silence =
+           size_t(silent_frames) * channels_ * sizeof(float);
         CHECKPOINT_M(ssprintf(
-            "p %i,%i: %i frames of silence needed", curofs, read_offset_,
-            silence));
+           "p %i,%i: %i frames of silence needed", curofs, read_offset_,
+           silent_frames));
 
         memset(buf, 0, silence);
         i_frames_read = silent_frames;
@@ -201,53 +263,69 @@ int RageSoundReader_Vorbisfile::Read(float* buf, int frames) {
     }
 
     if (i_frames_read == 0) {
-      int bstream;
-      float** pcm;
+      int bstream = -1;
+      float** pcm = nullptr;
       int ret = ov_read_float(vf_, &pcm, frames, &bstream);
 
-      {
-        vorbis_info* vi = ov_info(vf_, -1);
-        ASSERT(vi != nullptr);
-
-        if ((unsigned)vi->channels != channels_) {
-          RageException::Throw(
-              "File \"%s\" changes channel count from %i to %i; not supported.",
-              filename_.c_str(), channels_, (int)vi->channels);
-        }
-      }
-
       if (ret == OV_HOLE) {
+        if (++consecutive_holes > 50) {
+          SetError("ov_read_float encountered too many consecutive holes");
+          return ERROR;
+        }
         continue;
       }
-      if (ret == OV_EBADLINK) {
-        SetError(ssprintf("Read: OV_EBADLINK"));
-        return ERROR;
-      }
-
       if (ret == 0) {
         eof_ = true;
         continue;
       }
 
-      if (ret > 0) {
-        i_frames_read = ret;
+      if (ret < 0) {
+        SetError(ov_ssprintf(ret, "ov_read_float failed"));
+        return ERROR;
+      }
+      if (ret > frames || pcm == nullptr) {
+        SetError("ov_read_float returned an invalid PCM block");
+        return ERROR;
+      }
 
-        int num_channels = channels_;
-        for (int channel = 0; channel < num_channels; ++channel) {
-          const float* channel_in = pcm[channel];
-          float* channel_out = &buf[channel];
-          for (int i = 0; i < i_frames_read; ++i) {
-            *channel_out = *channel_in;
-            ++channel_in;
-            channel_out += num_channels;
-          }
+      vorbis_info* vi = ov_info(vf_, bstream);
+      if (vi == nullptr || vi->channels <= 0 || vi->rate <= 0) {
+        SetError("ov_read_float returned invalid Vorbis stream information");
+        return ERROR;
+      }
+      if (static_cast<unsigned>(vi->channels) != channels_) {
+        SetError(ssprintf(
+            "File \"%s\" changes channel count from %u to %i; not supported.",
+            filename_.c_str(), channels_, vi->channels));
+        return ERROR;
+      }
+
+      for (unsigned channel = 0; channel < channels_; ++channel) {
+        if (pcm[channel] == nullptr) {
+          SetError("ov_read_float returned a null channel buffer");
+          return ERROR;
+        }
+      }
+
+      i_frames_read = ret;
+      for (unsigned channel = 0; channel < channels_; ++channel) {
+        const float* channel_in = pcm[channel];
+        float* channel_out = &buf[channel];
+        for (int i = 0; i < i_frames_read; ++i) {
+          *channel_out = *channel_in;
+          ++channel_in;
+          channel_out += channels_;
         }
       }
     }
 
+    if (i_frames_read > std::numeric_limits<int>::max() - read_offset_) {
+      SetError("PCM position exceeds the supported frame range");
+      return ERROR;
+    }
     read_offset_ += i_frames_read;
 
-    buf += i_frames_read * channels_;
+    buf += size_t(i_frames_read) * channels_;
     frames_read += i_frames_read;
     frames -= i_frames_read;
   }
@@ -260,22 +338,37 @@ int RageSoundReader_Vorbisfile::Read(float* buf, int frames) {
 }
 
 int RageSoundReader_Vorbisfile::GetSampleRate() const {
-  ASSERT(vf_ != nullptr);
+  if (vf_ == nullptr) {
+    SetError("GetSampleRate called before opening a Vorbis stream");
+    return -1;
+  }
 
   vorbis_info* vi = ov_info(vf_, -1);
-  ASSERT(vi != nullptr);
+  if (vi == nullptr || vi->rate <= 0) {
+    SetError("ov_info returned an invalid sample rate");
+    return -1;
+  }
 
   return vi->rate;
 }
 
 int RageSoundReader_Vorbisfile::GetNextSourceFrame() const {
-  ASSERT(vf_ != nullptr);
+  if (vf_ == nullptr) {
+    SetError("GetNextSourceFrame called before opening a Vorbis stream");
+    return -1;
+  }
 
-  int frame = (int)ov_pcm_tell(vf_);
-  return frame;
+  const ogg_int64_t pcm_position = ov_pcm_tell(vf_);
+  if (pcm_position < 0 || pcm_position > std::numeric_limits<int>::max()) {
+    SetError("ov_pcm_tell returned an invalid PCM position");
+    return -1;
+  }
+
+  return static_cast<int>(pcm_position);
 }
 
-RageSoundReader_Vorbisfile::RageSoundReader_Vorbisfile() { vf_ = nullptr; }
+RageSoundReader_Vorbisfile::RageSoundReader_Vorbisfile()
+  : vf_(nullptr), eof_(false), read_offset_(0), channels_(0) {}
 
 RageSoundReader_Vorbisfile::~RageSoundReader_Vorbisfile() {
   if (vf_) {
